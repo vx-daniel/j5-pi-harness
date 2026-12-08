@@ -56,7 +56,7 @@ function normalize(finished: readonly ReadableSpan[]): RecordedTelemetrySpan[] {
 
 const conformance = createTelemetryAdapterConformance(async () => {
   const exporter = new InMemorySpanExporter()
-  const telemetry = createRunTelemetry({ resource: {}, spanProcessor: new SimpleSpanProcessor({ exporter }) })
+  const telemetry = createRunTelemetry({ resource: {}, spanProcessor: new SimpleSpanProcessor({ exporter }), captureContent: false })
   return {
     context: telemetry.context,
     ...(telemetry.context.propagation === undefined ? {} : { propagation: telemetry.context.propagation }),
