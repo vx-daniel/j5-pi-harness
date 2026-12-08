@@ -1,0 +1,22 @@
+{
+  "name": "j5-pi-harness",
+  "private": true,
+  "type": "module",
+  "description": "Spike: pi-durable behind j5's harness interface (number-5 docs/specs/harness-interface.md, step 4)",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "conformance": "bun scripts/conformance.ts"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0",
+    "@earendil-works/pi-mcp": "1.8.0",
+    "@earendil-works/pi-schema": "1.8.0",
+    "@viaanix/number-5": "git+ssh://git@github.com/Viaanix/number-5.git#57e80a0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}
