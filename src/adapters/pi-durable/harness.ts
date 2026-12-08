@@ -5,8 +5,8 @@
  * aborts the task. Events come from the generation and tool hooks, attributed to an agent by the
  * conversation they ran in.
  *
- * Spike scope: unattended runs only (the person channel is null), memory storage, todo state in
- * memory. See NOTES.md for what is measured.
+ * Attended runs (A1 to A5) go through the person channel (`person.ts`). Spike scope: memory
+ * storage, todo state and turn questions in memory. See NOTES.md for what is measured.
  */
 
 import { BACKGROUND_CONTEXT, type Context } from '@earendil-works/chord/context'
@@ -14,6 +14,7 @@ import type { AssistantMessage } from '@earendil-works/pi-ai'
 import {
   AssistantEntry,
   type AgentChange,
+  type Conversation,
   type ConversationId,
   configure,
   defineExtension,
@@ -33,12 +34,13 @@ import { obj, opt, str } from '@earendil-works/pi-schema'
 import type { HarnessCapabilities } from '@viaanix/number-5/packages/harness/src/capabilities.ts'
 import type { RunEnding } from '@viaanix/number-5/packages/harness/src/ending.ts'
 import type { HarnessEvent } from '@viaanix/number-5/packages/harness/src/events.ts'
-import type { Harness, HarnessRun } from '@viaanix/number-5/packages/harness/src/harness.ts'
+import type { Harness, HarnessRun, PersonChannel } from '@viaanix/number-5/packages/harness/src/harness.ts'
 import type { RunAgent, RunRequest } from '@viaanix/number-5/packages/harness/src/run-request.ts'
 
 import { EventQueue, now } from './event-queue.ts'
 import { openServers, type OpenServers } from './mcp.ts'
 import { modelsForRun, PROVIDER_ID } from './models.ts'
+import { Approval, PersonDesk } from './person.ts'
 import { createTodoTools } from './todos.ts'
 
 /** The delegation tool's name, fixed by the interface (`tool-names.ts`). */
@@ -79,6 +81,16 @@ class PiDurableRun {
   readonly extensionOf = new Map<string, Extension>()
   /** Delegations under way, by the lead's call id: the sub-agent's name. */
   private readonly openTasks = new Map<string, string>()
+  /** The person's side of an attended run. */
+  private readonly person = new PersonDesk()
+  /** Tool calls the person was asked about, so a gate's rerun after its wake asks no second time. */
+  private readonly askedCalls = new Set<string>()
+  private questionCount = 0
+  /** Set once the run has its ending and closes its storage. */
+  private closing = false
+  /** Whether the entry agent's turn is running, and whether the person interrupted it. */
+  private busy = false
+  private interrupting = false
   private durable: DurableHarness | undefined
   private rootId: ConversationId | undefined
   private servers: OpenServers | undefined
@@ -143,14 +155,39 @@ class PiDurableRun {
           }
         }),
         hook(ToolTask, {
-          beforeTool: (call, api) => {
-            if (this.request.mode !== 'unattended') {
+          beforeTool: async (call, api, context) => {
+            const agent = this.agentName(api.conversationId)
+            if ((this.request.preApproved[agent] ?? []).includes(call.name)) {
               return undefined
             }
-            const allowed = this.request.preApproved[this.agentName(api.conversationId)] ?? []
-            return allowed.includes(call.name)
-              ? undefined
-              : { block: `${call.name} is not pre-approved for this unattended run` }
+            if (this.request.mode === 'unattended') {
+              return { block: `${call.name} is not pre-approved for this unattended run` }
+            }
+            // A2: the call parks until the person answers; every wake runs this gate again from the top.
+            const state = await api.readSignal(Approval, call.id, context)
+            if (state === undefined) {
+              if (!this.askedCalls.has(call.id)) {
+                this.askedCalls.add(call.id)
+                this.person.questions.set(call.id, { about: 'tool', agent, taskId: api.taskId })
+                this.push({
+                  event: 'approval-asked',
+                  at: now(),
+                  agent,
+                  call: call.id,
+                  question: { about: 'tool', tool: call.name }
+                })
+              }
+              return { sleep: { signals: [Approval.key(call.id)] } }
+            }
+            if (state.kind === 'value' && state.value.allow) {
+              return undefined
+            }
+            return {
+              block:
+                state.kind === 'value'
+                  ? (state.value.reason ?? `the person refused ${call.name}`)
+                  : `the person did not answer about ${call.name}`
+            }
           },
           afterTool: (call, result, api) => {
             // A task cut off by an abort never returned from transfer_task: close its bracket here, after the
@@ -209,8 +246,13 @@ class PiDurableRun {
             ? args.task
             : `${args.task}\n\n<expected_output>\n${args.expected_output}\n</expected_output>`
         const child = (await api.conversation(childId, context))!
-        const settled = await (await child.submit({ type: 'input', content }, context)).wait(context)
-        const outcome = await this.settle(settled, context)
+        let settled = await (await child.submit({ type: 'input', content }, context)).wait(context)
+        let outcome = await this.settle(settled, context)
+        // A4: attended, a sub-agent at its limit asks the person; more turns continue the same task.
+        while (outcome.kind === 'limit' && (await this.askTurns(sub.name))) {
+          settled = await (await child.submit({ type: 'continue' }, context)).wait(context)
+          outcome = await this.settle(settled, context)
+        }
         this.openTasks.delete(api.callId)
         if (outcome.kind === 'limit') {
           this.push({ event: 'limit-reached', at: now(), agent: sub.name, limit: 'turns' })
@@ -233,7 +275,7 @@ class PiDurableRun {
 
   /** A settled submission in j5's words. */
   private async settle(settled: SettledSubmissionRecord, context: Context): Promise<Settled> {
-    if (settled.status === 'done' && settled.type === 'input') {
+    if (settled.status === 'done' && settled.type !== 'write' && settled.answer !== undefined) {
       const entry = await this.durable!.commit((tx) => tx.entry(AssistantEntry, settled.answer), context)
       return { kind: 'answered', text: answerText(entry?.model?.[0] as AssistantMessage | undefined) }
     }
@@ -278,27 +320,14 @@ class PiDurableRun {
       if (this.stopReason !== undefined) {
         return { kind: 'stopped', reason: this.stopReason }
       }
-      const settled = await (await root.submit({ type: 'input', content: request.message }, context)).wait(context)
-      const outcome = await this.settle(settled, context)
-      if (this.stopReason !== undefined) {
-        return { kind: 'stopped', reason: this.stopReason }
-      }
-      switch (outcome.kind) {
-        case 'answered':
-          return { kind: 'answered', answer: outcome.text }
-        case 'limit':
-          this.push({ event: 'limit-reached', at: now(), agent: entry.name, limit: 'turns' })
-          return { kind: 'limit', agent: entry.name, limit: 'turns' }
-        case 'failed':
-          return { kind: 'failed', failure: outcome.failure, message: outcome.message }
-      }
-      return { kind: 'stopped', reason: 'aborted' }
+      return await this.turns(root, entry, context)
     } catch (error) {
       if (this.stopReason !== undefined) {
         return { kind: 'stopped', reason: this.stopReason }
       }
       return { kind: 'failed', failure: 'harness', message: String(error) }
     } finally {
+      this.closing = true
       clearTimeout(this.deadlineTimer)
       await this.servers?.close()
       await this.durable?.close(context).catch(() => undefined)
@@ -307,12 +336,131 @@ class PiDurableRun {
     }
   }
 
-  /** Stops the run: the root's work is aborted, owned tasks first, then every server closes. */
+  /**
+   * The entry agent's turns. Unattended, the first ending is the run's. Attended (A1, A3, A4), an
+   * answer or an interrupt ends a turn and the person's next action decides: a message starts the
+   * next turn, `end` ends the run.
+   */
+  private async turns(root: Conversation, entry: RunAgent, context: Context): Promise<RunEnding> {
+    const attended = this.request.mode === 'attended'
+    let draft: { type: 'input'; content: string } | { type: 'continue' } = {
+      type: 'input',
+      content: this.request.message
+    }
+    for (;;) {
+      this.busy = true
+      const settled = await (await root.submit(draft, context)).wait(context)
+      this.busy = false
+      if (this.stopReason !== undefined) {
+        return { kind: 'stopped', reason: this.stopReason }
+      }
+      const interrupted = this.interrupting
+      this.interrupting = false
+      const outcome: Settled = interrupted ? { kind: 'stopped' } : await this.settle(settled, context)
+      if (outcome.kind === 'limit') {
+        if (await this.askTurns(entry.name)) {
+          draft = { type: 'continue' }
+          continue
+        }
+        this.push({ event: 'limit-reached', at: now(), agent: entry.name, limit: 'turns' })
+        return { kind: 'limit', agent: entry.name, limit: 'turns' }
+      }
+      if (outcome.kind === 'failed') {
+        return { kind: 'failed', failure: outcome.failure, message: outcome.message }
+      }
+      if (outcome.kind === 'stopped' && !interrupted) {
+        return { kind: 'stopped', reason: 'aborted' }
+      }
+      if (interrupted) {
+        this.push({ event: 'interrupted', at: now(), agent: entry.name })
+      }
+      this.push({ event: 'turn-ended', at: now(), agent: entry.name, reason: interrupted ? 'interrupted' : 'answered' })
+      const answer = outcome.kind === 'answered' ? outcome.text : undefined
+      if (!attended) {
+        return { kind: 'answered', answer: answer ?? '' }
+      }
+      const action = await this.person.next()
+      if (action.kind === 'say') {
+        draft = { type: 'input', content: action.text }
+        continue
+      }
+      if (action.kind === 'stop' || answer === undefined) {
+        return { kind: 'stopped', reason: this.stopReason ?? 'the person ended the run after an interrupted turn' }
+      }
+      return { kind: 'answered', answer }
+    }
+  }
+
+  /**
+   * A4: asks the person for more turns for an agent at its limit. Unattended, or once stopping, the
+   * answer is no at once.
+   * @param agent - The agent at its limit.
+   * @returns whether the person gave more turns
+   */
+  private askTurns(agent: string): Promise<boolean> {
+    if (this.request.mode !== 'attended' || this.stopReason !== undefined) {
+      return Promise.resolve(false)
+    }
+    this.questionCount += 1
+    const call = `turns-${this.questionCount}`
+    const { promise, resolve } = Promise.withResolvers<boolean>()
+    this.person.questions.set(call, { about: 'turns', agent, answer: resolve })
+    this.push({ event: 'approval-asked', at: now(), agent, call, question: { about: 'turns' } })
+    return promise
+  }
+
+  /** The person channel of an attended run. */
+  personChannel(): PersonChannel {
+    return {
+      say: async (text) => {
+        this.person.enqueue({ kind: 'say', text })
+      },
+      approve: async (call, approved, reason) => {
+        const question = this.person.questions.get(call)
+        if (question === undefined) {
+          return
+        }
+        this.person.questions.delete(call)
+        this.push({ event: 'approval-answered', at: now(), agent: question.agent, call, approved })
+        if (question.about === 'turns') {
+          question.answer(approved)
+          return
+        }
+        const value = reason === undefined ? { allow: approved } : { allow: approved, reason }
+        await this.durable?.signal(question.taskId, Approval, call, value, BACKGROUND_CONTEXT)
+      },
+      interrupt: async () => {
+        if (!this.busy || this.durable === undefined || this.rootId === undefined) {
+          return
+        }
+        this.interrupting = true
+        const root = await this.durable.conversation(this.rootId, BACKGROUND_CONTEXT)
+        await root?.abort(BACKGROUND_CONTEXT)
+      },
+      end: async () => {
+        this.person.enqueue({ kind: 'end' })
+      }
+    }
+  }
+
+  /**
+   * Stops the run: a running turn's work is aborted, owned tasks first, then every server closes.
+   * Waiting on the person, no turn runs: the queued `stop` ends the turn loop.
+   */
   async stop(reason: string): Promise<void> {
     this.stopReason ??= reason
-    if (this.durable !== undefined && this.rootId !== undefined) {
-      const root = await this.durable.conversation(this.rootId, BACKGROUND_CONTEXT)
-      await root?.abort(BACKGROUND_CONTEXT)
+    this.person.refuseAll()
+    this.person.enqueue({ kind: 'stop' })
+    if (this.busy && this.durable !== undefined && this.rootId !== undefined) {
+      try {
+        const root = await this.durable.conversation(this.rootId, BACKGROUND_CONTEXT)
+        await root?.abort(BACKGROUND_CONTEXT)
+      } catch (error) {
+        // The turn ended and the run closed its storage meanwhile: nothing is left to abort.
+        if (!this.closing) {
+          throw error
+        }
+      }
     }
     await this.ending
   }
@@ -337,7 +485,7 @@ function report(agent: string, outcome: Settled): string {
   }
 }
 
-/** What this adapter declares. Attended is declared so required-capability checks pass; it is not built yet. */
+/** What this adapter declares. */
 const CAPABILITIES: HarnessCapabilities = {
   unattended: true,
   attended: true,
@@ -363,7 +511,7 @@ export function createPiDurableHarness(): Harness {
         events: run.events,
         ending: run.ending,
         stop: (reason) => run.stop(reason),
-        person: null
+        person: request.mode === 'attended' ? run.personChannel() : null
       }
     }
   }

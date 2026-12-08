@@ -24,6 +24,10 @@ Step 4 of number-5's [harness interface spec](https://github.com/Viaanix/number-
 | ending | the root submission's settlement: `done` → `answered`; `unanswered` `turn_limit` → `limit`, `model_error` → `failed`/`model`, `aborted` → `stopped`, else `failed`/`harness` |
 | stop | `root.abort()`, which aborts owned work bottom-up, then every MCP client closes |
 | deadline | a timer calling `stop` |
+| attended turns (A1) | a turn loop on the root: an answer or an interrupt ends a turn (`turn-ended`); `say` submits the next input, `end` ends the run, `answered` when the last turn answered, else `stopped` |
+| tool approval (A2) | a `beforeTool` gate that parks the call on the `j5.approval` signal keyed by the call id; `approve` delivers it with `harness.signal()`; a refusal is a `block` carrying the person's reason |
+| interrupt (A3) | `root.abort()` while a turn runs; the run goes on, `interrupted` then `turn-ended` |
+| more turns (A4) | the `turn_limit` settlement becomes an `approval-asked` about `turns`; yes submits a `continue` on the same conversation, the root's or the sub-agent's; no ends the task or run `limit` |
 
 ## Conformance, 2026-12-08
 
@@ -32,7 +36,9 @@ Step 4 of number-5's [harness interface spec](https://github.com/Viaanix/number-
 | endings, stop mid-call, unattended refusals (6) | 6 pass |
 | delegation D1–D10 (8) | 8 pass |
 | long call, 31 min (1) | pass (1860.2 s) |
-| attended A1–A5 (5) | 0 pass: the person channel is not built |
+| attended A1–A5 (5) | 5 pass |
+
+Beyond the suite, run once as throwaway cases: more turns approved then refused (two questions, then `limit`); a sub-agent's limit refused (its task ends `limit`, the lead answers); a stop while waiting on a silent person, and while a call waits on approval (both end `stopped`, nothing hangs).
 
 ## Findings
 
@@ -40,11 +46,12 @@ Step 4 of number-5's [harness interface spec](https://github.com/Viaanix/number-
 2. **pi-ai's `usage.input` excludes cached tokens.** The scripted model reports 10 prompt tokens, 2 cached; the event carries `input: 8, cachedInput: 2`. Whether j5's `input` means with or without the cached part is not stated in `job-events.ts`; the docker-agent adapter must agree, or per-agent token counts differ by harness.
 3. **A sub-agent stopped mid-task never returns from `transfer_task`.** Its `delegation-ended` is reported from the lead call's `afterTool`, which runs after the sub-agent's own abort reports because pi-durable aborts bottom-up; pushing it from the tool's `catch` put it before the sub-agent's last `tool-call`.
 4. **A tool call cut off by a stop reports `failed`.** The interface's tool outcomes have no `stopped`; worth deciding whether it should.
-5. **`attended: true` is declared but not built.** `startRun` refuses any harness without it, so a partial adapter cannot run the unattended cases without the claim. Declared so, and the attended cases fail honestly.
-6. **Not exercised by the suite:** `notice`, `compacted` and `turn-ended` events (none emitted), the deadline, telemetry, effort (passed to `thinkingLevel` unmapped), and durability itself (memory storage; Enso's #863 hazards: a tool's process outliving a killed host, a second opener running work twice).
+5. **A4's "more turns" is a fresh full budget.** pi-durable's `continue` starts the turn count at 0, so a yes gives the agent `turnLimit` more turns; docker-agent's gives 10. The spec says neither; one of them is a deviation until it does.
+6. **A tool question survives a restart; a turns question does not.** The tool gate is a durable park on a signal. The turns question is asked after the run or task settled, held as an in-memory promise; a durable version would park the turn loop (or the `transfer_task` call) on a signal too.
+7. **`turn-ended` is emitted for the entry agent only,** at each of its answers or interrupts, in both modes; a sub-agent's task ending is `delegation-ended`.
+8. **Not exercised by the suite:** `notice` and `compacted` events (none emitted), the deadline, telemetry, effort (passed to `thinkingLevel` unmapped), and durability itself (memory storage; Enso's #863 hazards: a tool's process outliving a killed host, a second opener running work twice).
 
 ## Next slices
 
-1. Attended runs through the person channel: A2 a `beforeTool` sleep on a signal answered by `approve`; A1 `say` as a follow-up input; A4 the `turn_limit` settlement turned into a question, `approve` a `continue` (fresh `maxTurns` budget, unlike docker-agent's 10 more); A3 `interrupt` as an abort that keeps the run.
-2. SQLite storage at `recordDirectory`, then the #863 cases: kill the host during a shell call, reopen from a second process.
-3. j5's file and shell servers (#689) as grants, once they exist; nothing here changes for them.
+1. SQLite storage at `recordDirectory`, then the #863 cases: kill the host during a shell call, reopen from a second process. The turns question moves onto a signal in the same slice.
+2. j5's file and shell servers (#689) as grants, once they exist; nothing here changes for them.
