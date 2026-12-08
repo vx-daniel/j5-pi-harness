@@ -9,7 +9,7 @@
  * storage, todo state and turn questions in memory. See NOTES.md for what is measured.
  */
 
-import { BACKGROUND_CONTEXT, type Context } from '@earendil-works/chord/context'
+import { BACKGROUND_CONTEXT, type Context, withTelemetry } from '@earendil-works/chord/context'
 import type { AssistantMessage } from '@earendil-works/pi-ai'
 import {
   AssistantEntry,
@@ -48,7 +48,15 @@ import { DEFAULT_CONTEXT_WINDOW_TOKENS, modelsForRun, PROVIDER_ID } from './mode
 import { Approval, PersonDesk } from './person.ts'
 import { sweepTagged } from './process-tag.ts'
 import { openRecord, type RunRecord } from './record.ts'
-import { AGENT_ATTRIBUTE, type RunTelemetry, telemetryForRequest } from './telemetry.ts'
+import { contentCaptureRequested, GENAI, OPERATION } from './genai.ts'
+import {
+  AGENT_ATTRIBUTE,
+  recordChatInput,
+  recordChatOutput,
+  recordToolContent,
+  type RunTelemetry,
+  telemetryForRequest
+} from './telemetry.ts'
 import { createTaskList } from './todos.ts'
 
 /** The most todo items, and title characters, an event keeps: `job-events.ts`'s own limits. */
@@ -208,13 +216,15 @@ class PiDurableRun {
       hooks: [
         hook(GenerationTask, {
           // Each model request's phase span names its agent; pi-ai's request span is its child.
-          beforeRequest: async (_request, api, context) => {
+          beforeRequest: async (request, api, context) => {
             const agent = await this.resolveAgent(api, api.conversationId, context)
             context.telemetry.setAttributes({ [AGENT_ATTRIBUTE]: agent.name })
+            recordChatInput(context.telemetry, request.messages)
             return undefined
           },
           afterResponse: async (message, api, context) => {
             const agent = await this.resolveAgent(api, api.conversationId, context)
+            recordChatOutput(context.telemetry, message)
             this.lastUsage.set(api.conversationId, {
               input: message.usage.input + message.usage.cacheRead + message.usage.cacheWrite,
               output: message.usage.output
@@ -306,6 +316,11 @@ class PiDurableRun {
               this.openTasks.delete(call.id)
               this.push({ event: 'delegation-ended', at: now(), agent: open, ending: { kind: 'stopped' } })
             }
+            recordToolContent(
+              context.telemetry,
+              call.arguments,
+              (result.output ?? []).flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('')
+            )
             const refused = result.diagnostics?.some((diagnostic) => diagnostic.code === 'blocked')
             this.push({
               event: 'tool-call',
@@ -370,13 +385,22 @@ class PiDurableRun {
             : `${args.task}\n\n<expected_output>\n${args.expected_output}\n</expected_output>`
         const child = (await api.conversation(childId, context))!
         const requestId = `transfer:${api.taskId}`
-        let settled = await (await child.submit({ type: 'input', content, requestId }, context)).wait(context)
-        let outcome = await this.settle(settled, context)
-        // A4: attended, a sub-agent at its limit asks the person; more turns continue the same task.
-        while (outcome.kind === 'limit' && (await this.askTurns(sub.name))) {
-          settled = await (await child.submit({ type: 'continue' }, context)).wait(context)
-          outcome = await this.settle(settled, context)
-        }
+        // The task's work is its own trace in pi-durable, linked to this span: the delegation as GenAI names it.
+        const invokeAgent = { [GENAI.operation]: OPERATION.invokeAgent, [GENAI.agent]: sub.name }
+        const outcome = await context.telemetry.startSpan(
+          { name: `${OPERATION.invokeAgent} ${sub.name}`, attributes: invokeAgent },
+          async (span) => {
+            const within = withTelemetry(span, context)
+            let settled = await (await child.submit({ type: 'input', content, requestId }, within)).wait(within)
+            let ended = await this.settle(settled, within)
+            // A4: attended, a sub-agent at its limit asks the person; more turns continue the same task.
+            while (ended.kind === 'limit' && (await this.askTurns(sub.name))) {
+              settled = await (await child.submit({ type: 'continue' }, within)).wait(within)
+              ended = await this.settle(settled, within)
+            }
+            return ended
+          }
+        )
         this.openTasks.delete(api.callId)
         if (outcome.kind === 'limit') {
           this.push({ event: 'limit-reached', at: now(), agent: sub.name, limit: 'turns' })
@@ -417,7 +441,7 @@ class PiDurableRun {
     }
     try {
       this.record = await openRecord(request.runId, request.recordDirectory)
-      this.telemetry = request.telemetry === null ? undefined : telemetryForRequest(request.telemetry, request.runId)
+      this.telemetry = request.telemetry === null ? undefined : telemetryForRequest(request.telemetry, request.runId, this.options.captureContent)
       if (this.record.resumed) {
         // The host that ran this store before was killed: what it started may still run (Enso #863).
         sweepTagged(request.runId)
@@ -666,6 +690,12 @@ export interface PiDurableHarnessOptions {
   contextWindowTokens: number
   /** pi-durable's compaction settings; its defaults when absent. */
   compaction?: CompactionSettings
+  /**
+   * Whether telemetry carries message content (prompts, answers, tool arguments and results), as
+   * docker-agent's does when `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` is set; by
+   * default, that variable in this process's environment.
+   */
+  captureContent: boolean
 }
 
 /**
@@ -676,7 +706,8 @@ export interface PiDurableHarnessOptions {
 export function createPiDurableHarness(options: Partial<PiDurableHarnessOptions> = {}): Harness {
   const setup: PiDurableHarnessOptions = {
     contextWindowTokens: options.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
-    ...(options.compaction === undefined ? {} : { compaction: options.compaction })
+    ...(options.compaction === undefined ? {} : { compaction: options.compaction }),
+    captureContent: options.captureContent ?? contentCaptureRequested(process.env)
   }
   return {
     name: 'pi-durable',
