@@ -48,6 +48,7 @@ import { DEFAULT_CONTEXT_WINDOW_TOKENS, modelsForRun, PROVIDER_ID } from './mode
 import { Approval, PersonDesk } from './person.ts'
 import { sweepTagged } from './process-tag.ts'
 import { openRecord, type RunRecord } from './record.ts'
+import { AGENT_ATTRIBUTE, type RunTelemetry, telemetryForRequest } from './telemetry.ts'
 import { createTaskList } from './todos.ts'
 
 /** The most todo items, and title characters, an event keeps: `job-events.ts`'s own limits. */
@@ -120,6 +121,7 @@ class PiDurableRun {
   private rootId: ConversationId | undefined
   private servers: OpenServers | undefined
   private record: RunRecord | undefined
+  private telemetry: RunTelemetry | undefined
   private stopReason: string | undefined
   private deadlineTimer: ReturnType<typeof setTimeout> | undefined
   readonly ending: Promise<RunEnding>
@@ -205,6 +207,12 @@ class PiDurableRun {
       name: 'j5-events',
       hooks: [
         hook(GenerationTask, {
+          // Each model request's phase span names its agent; pi-ai's request span is its child.
+          beforeRequest: async (_request, api, context) => {
+            const agent = await this.resolveAgent(api, api.conversationId, context)
+            context.telemetry.setAttributes({ [AGENT_ATTRIBUTE]: agent.name })
+            return undefined
+          },
           afterResponse: async (message, api, context) => {
             const agent = await this.resolveAgent(api, api.conversationId, context)
             this.lastUsage.set(api.conversationId, {
@@ -257,6 +265,7 @@ class PiDurableRun {
         hook(ToolTask, {
           beforeTool: async (call, api, context) => {
             const agent = (await this.resolveAgent(api, api.conversationId, context)).name
+            context.telemetry.setAttributes({ [AGENT_ATTRIBUTE]: agent })
             if ((this.request.preApproved[agent] ?? []).includes(call.name)) {
               return undefined
             }
@@ -408,6 +417,7 @@ class PiDurableRun {
     }
     try {
       this.record = await openRecord(request.runId, request.recordDirectory)
+      this.telemetry = request.telemetry === null ? undefined : telemetryForRequest(request.telemetry, request.runId)
       if (this.record.resumed) {
         // The host that ran this store before was killed: what it started may still run (Enso #863).
         sweepTagged(request.runId)
@@ -434,6 +444,7 @@ class PiDurableRun {
         {
           models: modelsForRun(request, this.options.contextWindowTokens),
           registry,
+          ...(this.telemetry === undefined ? {} : { telemetry: this.telemetry.context }),
           settings: { extensions: [], ...(this.options.compaction === undefined ? {} : { compaction: this.options.compaction }) },
           // A report is pi-durable's word that code of the run failed in a way it recovered from.
           onReport: (report) => {
@@ -471,6 +482,8 @@ class PiDurableRun {
       clearTimeout(this.deadlineTimer)
       await this.servers?.close()
       await this.durable?.close(context).catch(() => undefined)
+      // Everything recorded is exported before the ending, within a bound (docker-agent's `--otel` loses its last batch).
+      await this.telemetry?.shutdown()
       this.record?.release()
       // Whatever the run's processes started and left behind: the servers' children, their children.
       sweepTagged(request.runId)
@@ -641,7 +654,7 @@ const CAPABILITIES: HarnessCapabilities = {
   delegation: true,
   stop: true,
   reportsRefusals: true,
-  telemetryExport: false
+  telemetryExport: true
 }
 
 /** How the adapter is set up, beyond the request. */
