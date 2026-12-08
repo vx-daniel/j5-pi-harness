@@ -23,7 +23,8 @@ import {
   GenerationTask,
   Harness as DurableHarness,
   hook,
-  MemoryStorage,
+  defineDoc,
+  type DocumentReader,
   type SettledSubmissionRecord,
   ToolTask,
   type ToolRegistration,
@@ -41,10 +42,26 @@ import { EventQueue, now } from './event-queue.ts'
 import { openServers, type OpenServers } from './mcp.ts'
 import { modelsForRun, PROVIDER_ID } from './models.ts'
 import { Approval, PersonDesk } from './person.ts'
+import { sweepTagged } from './process-tag.ts'
+import { openRecord, type RunRecord } from './record.ts'
 import { createTodoTools } from './todos.ts'
 
 /** The delegation tool's name, fixed by the interface (`tool-names.ts`). */
 const DELEGATION_TOOL = 'transfer_task'
+
+/**
+ * The agent a conversation runs, stored with it, so a resumed run attributes a sub-agent's events
+ * before its `transfer_task` call reruns.
+ */
+const AgentNameDoc = defineDoc<{ name: string }>({
+  kind: 'j5.agent',
+  version: 1,
+  scope: 'conversation',
+  history: 'latest',
+  fork: 'initial',
+  initial: () => ({ name: '' }),
+  checkpointWhen: () => false
+})
 
 /** How a delegated task or the run ended, before it becomes an ending or a report. */
 type Settled =
@@ -94,6 +111,7 @@ class PiDurableRun {
   private durable: DurableHarness | undefined
   private rootId: ConversationId | undefined
   private servers: OpenServers | undefined
+  private record: RunRecord | undefined
   private stopReason: string | undefined
   private deadlineTimer: ReturnType<typeof setTimeout> | undefined
   readonly ending: Promise<RunEnding>
@@ -102,9 +120,24 @@ class PiDurableRun {
     this.ending = this.run()
   }
 
-  /** The agent a conversation runs; the entry agent when unknown, which should not happen. */
+  /** The agent a conversation runs, from memory; the entry agent when unknown. */
   agentName(conversationId: ConversationId): string {
     return this.agentOf.get(conversationId)?.name ?? this.request.team.entryAgent
+  }
+
+  /**
+   * The agent a conversation runs, read from its `j5.agent` document when this process has not seen
+   * it yet: after a resume, a sub-agent's work can run before its `transfer_task` call reruns.
+   */
+  private async resolveAgent(reader: DocumentReader, conversationId: ConversationId, context: Context): Promise<RunAgent> {
+    const known = this.agentOf.get(conversationId)
+    if (known !== undefined) {
+      return known
+    }
+    const name = (await reader.snapshot(AgentNameDoc, conversationId, context))?.name
+    const agent = this.agent(name === undefined || name === '' ? this.request.team.entryAgent : name)
+    this.agentOf.set(conversationId, agent)
+    return agent
   }
 
   private agent(name: string): RunAgent {
@@ -137,13 +170,13 @@ class PiDurableRun {
       name: 'j5-events',
       hooks: [
         hook(GenerationTask, {
-          afterResponse: (message, api) => {
-            const agent = this.agentOf.get(api.conversationId)
+          afterResponse: async (message, api, context) => {
+            const agent = await this.resolveAgent(api, api.conversationId, context)
             this.push({
               event: 'model-call',
               at: now(),
-              agent: this.agentName(api.conversationId),
-              model: agent?.model.id ?? message.model,
+              agent: agent.name,
+              model: agent.model.id,
               usage: {
                 input: message.usage.input,
                 output: message.usage.output,
@@ -156,7 +189,7 @@ class PiDurableRun {
         }),
         hook(ToolTask, {
           beforeTool: async (call, api, context) => {
-            const agent = this.agentName(api.conversationId)
+            const agent = (await this.resolveAgent(api, api.conversationId, context)).name
             if ((this.request.preApproved[agent] ?? []).includes(call.name)) {
               return undefined
             }
@@ -189,7 +222,7 @@ class PiDurableRun {
                   : `the person did not answer about ${call.name}`
             }
           },
-          afterTool: (call, result, api) => {
+          afterTool: async (call, result, api, context) => {
             // A task cut off by an abort never returned from transfer_task: close its bracket here, after the
             // sub-agent's own abort reports, since abort runs bottom-up (D9, D10).
             const open = this.openTasks.get(call.id)
@@ -201,7 +234,7 @@ class PiDurableRun {
             this.push({
               event: 'tool-call',
               at: now(),
-              agent: this.agentName(api.conversationId),
+              agent: (await this.resolveAgent(api, api.conversationId, context)).name,
               tool: call.name,
               outcome: refused === true ? 'refused' : result.isError === true ? 'failed' : 'ok',
               todos: null
@@ -225,6 +258,9 @@ class PiDurableRun {
       }),
       // D6: a lead has one task open at a time, so its round runs its calls one by one.
       executionMode: 'sequential',
+      // Safe to rerun after a crash: a rerun finds the child this call created, and its submission by
+      // request id, so the task neither starts twice nor starts over.
+      replay: 'safe',
       execute: async (args, api, context) => {
         if (!lead.delegatesTo.includes(args.agent)) {
           return {
@@ -234,8 +270,13 @@ class PiDurableRun {
         }
         const sub = this.agent(args.agent)
         const childId = await api.commit(async (tx) => {
+          const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0]
+          if (existing !== undefined) {
+            return existing.id
+          }
           const created = await tx.createConversation({ ownership: { kind: 'task', taskId: api.taskId } })
           await configure(tx, created.id, this.agentChange(sub))
+          ;(await tx.doc(AgentNameDoc, created.id)).name = sub.name
           return created.id
         }, context)
         this.agentOf.set(childId, sub)
@@ -246,7 +287,8 @@ class PiDurableRun {
             ? args.task
             : `${args.task}\n\n<expected_output>\n${args.expected_output}\n</expected_output>`
         const child = (await api.conversation(childId, context))!
-        let settled = await (await child.submit({ type: 'input', content }, context)).wait(context)
+        const requestId = `transfer:${api.taskId}`
+        let settled = await (await child.submit({ type: 'input', content, requestId }, context)).wait(context)
         let outcome = await this.settle(settled, context)
         // A4: attended, a sub-agent at its limit asks the person; more turns continue the same task.
         while (outcome.kind === 'limit' && (await this.askTurns(sub.name))) {
@@ -292,6 +334,11 @@ class PiDurableRun {
       this.deadlineTimer = setTimeout(() => void this.stop('the deadline passed'), Math.max(0, left))
     }
     try {
+      this.record = await openRecord(request.runId, request.recordDirectory)
+      if (this.record.resumed) {
+        // The host that ran this store before was killed: what it started may still run (Enso #863).
+        sweepTagged(request.runId)
+      }
       this.servers = await openServers(request.team.agents, request)
       const registry = createRegistry()
       const events = this.eventsExtension()
@@ -310,11 +357,16 @@ class PiDurableRun {
         this.extensionOf.set(agent.name, extension)
       }
       this.durable = await DurableHarness.open(
-        new MemoryStorage(),
+        this.record.storage,
         { models: modelsForRun(request), registry, settings: { extensions: [] } },
         context
       )
-      const root = await this.durable.root(context, { agent: this.agentChange(entry) })
+      const root = await this.durable.root(context, {
+        agent: this.agentChange(entry),
+        init: async (tx, id) => {
+          ;(await tx.doc(AgentNameDoc, id)).name = entry.name
+        }
+      })
       this.rootId = root.id
       this.agentOf.set(root.id, entry)
       if (this.stopReason !== undefined) {
@@ -331,6 +383,9 @@ class PiDurableRun {
       clearTimeout(this.deadlineTimer)
       await this.servers?.close()
       await this.durable?.close(context).catch(() => undefined)
+      this.record?.release()
+      // Whatever the run's processes started and left behind: the servers' children, their children.
+      sweepTagged(request.runId)
       this.push({ event: 'run-ended', at: now(), agent: entry.name })
       this.events.end()
     }
@@ -343,12 +398,15 @@ class PiDurableRun {
    */
   private async turns(root: Conversation, entry: RunAgent, context: Context): Promise<RunEnding> {
     const attended = this.request.mode === 'attended'
-    let draft: { type: 'input'; content: string } | { type: 'continue' } = {
+    let turn = 1
+    let draft: { type: 'input'; content: string; requestId: string } | { type: 'continue' } = {
       type: 'input',
-      content: this.request.message
+      content: this.request.message,
+      requestId: `turn:${turn}`
     }
     for (;;) {
       this.busy = true
+      // A resumed run submits its turn again under the same request id and gets the stored one back.
       const settled = await (await root.submit(draft, context)).wait(context)
       this.busy = false
       if (this.stopReason !== undefined) {
@@ -381,7 +439,8 @@ class PiDurableRun {
       }
       const action = await this.person.next()
       if (action.kind === 'say') {
-        draft = { type: 'input', content: action.text }
+        turn += 1
+        draft = { type: 'input', content: action.text, requestId: `turn:${turn}` }
         continue
       }
       if (action.kind === 'stop' || answer === undefined) {

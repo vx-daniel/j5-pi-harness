@@ -17,6 +17,8 @@ import { defineTool, type ToolRegistration } from '@earendil-works/pi-durable'
 
 import type { RunAgent, RunRequest, ToolGrant } from '@viaanix/number-5/packages/harness/src/run-request.ts'
 
+import { RUN_TAG_VARIABLE } from './process-tag.ts'
+
 /** A server grant. */
 type ServerGrant = Extract<ToolGrant, { kind: 'server' }>
 
@@ -72,7 +74,8 @@ function transportFor(grant: ServerGrant, request: RunRequest): McpTransport {
         ...pick(BASE_VARIABLES),
         ...pick(request.secrets),
         ...request.environment,
-        ...connection.environment
+        ...connection.environment,
+        [RUN_TAG_VARIABLE]: request.runId
       },
       stderr: 'pipe'
     })

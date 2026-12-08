@@ -5,7 +5,8 @@
   "description": "Spike: pi-durable behind j5's harness interface (number-5 docs/specs/harness-interface.md, step 4)",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "conformance": "bun scripts/conformance.ts"
+    "conformance": "bun scripts/conformance.ts",
+    "durability": "bun scripts/durability.ts"
   },
   "dependencies": {
     "@earendil-works/chord": "1.8.0",
