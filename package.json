@@ -6,7 +6,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "conformance": "bun scripts/conformance.ts",
-    "durability": "bun scripts/durability.ts"
+    "durability": "bun scripts/durability.ts",
+    "test": "bun test"
   },
   "dependencies": {
     "@earendil-works/chord": "1.8.0",
@@ -14,7 +15,7 @@
     "@earendil-works/pi-durable": "1.8.0",
     "@earendil-works/pi-mcp": "1.8.0",
     "@earendil-works/pi-schema": "1.8.0",
-    "@viaanix/number-5": "git+ssh://git@github.com/Viaanix/number-5.git#57e80a0"
+    "@viaanix/number-5": "git+ssh://git@github.com/Viaanix/number-5.git#d6af085"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",

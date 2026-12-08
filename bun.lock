@@ -10,7 +10,7 @@
         "@earendil-works/pi-durable": "1.8.0",
         "@earendil-works/pi-mcp": "1.8.0",
         "@earendil-works/pi-schema": "1.8.0",
-        "@viaanix/number-5": "git+ssh://git@github.com/Viaanix/number-5.git#57e80a0",
+        "@viaanix/number-5": "git+ssh://git@github.com/Viaanix/number-5.git#d6af085",
       },
       "devDependencies": {
         "@types/bun": "^1.4.5",
@@ -165,7 +165,7 @@
 
     "@typescript/typescript-win32-x64": ["@typescript/typescript-win32-x64@7.0.2", "", { "os": "win32", "cpu": "x64" }, "sha512-0BQ3HkAHHlKLSp1qRvf3SUhGpGsDuhB/jgFw75guyqbxJqEaS0Cw/VFO8i2nHglJUzQCRtMMR/IBAKE3ETMC4g=="],
 
-    "@viaanix/number-5": ["@viaanix/number-5@git+ssh://git@github.com/Viaanix/number-5.git#57e80a0316da562105bc60e1e8296a841d835451", { "dependencies": { "@clack/prompts": "^1.8.1", "@modelcontextprotocol/sdk": "^1.32.2", "yaml": "^2.9.1", "zod": "^4.6.7" }, "hasInstallScript": true, "bin": { "j5": "packages/launcher/src/cli.ts" } }, "57e80a0316da562105bc60e1e8296a841d835451"],
+    "@viaanix/number-5": ["@viaanix/number-5@git+ssh://git@github.com/Viaanix/number-5.git#d6af085c9778d683ea24f10fbea0e4f83c6b8828", { "dependencies": { "@clack/prompts": "^1.8.1", "@modelcontextprotocol/sdk": "^1.32.2", "yaml": "^2.9.1", "zod": "^4.6.7" }, "hasInstallScript": true, "bin": { "j5": "packages/launcher/src/cli.ts" } }, "d6af085c9778d683ea24f10fbea0e4f83c6b8828"],
 
     "accepts": ["accepts@2.0.0", "", { "dependencies": { "mime-types": "^3.0.0", "negotiator": "^1.0.0" } }, "sha512-5cvg6CtKwfgdmVqY1WIiXKc3Q1bkRqGLi+2W/6ao+6Y7gu/RCwRuAhGEzh5B4KlszSuTLgZYuqFqo5bImjNKng=="],
 

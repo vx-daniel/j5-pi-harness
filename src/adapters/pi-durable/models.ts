@@ -13,27 +13,38 @@ import type { RunRequest } from '@viaanix/number-5/packages/harness/src/run-requ
 /** The provider id every agent's model reference names. */
 export const PROVIDER_ID = 'j5'
 
+/** The context window an agent's model is given, for compaction: the request does not carry one. */
+export const DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000
+
 /**
- * A Models collection holding only the run's endpoint and its agents' model ids.
+ * A Models collection holding only the run's endpoint and its agents' model ids. The endpoint is
+ * OpenAI-compatible whatever the model behind it, so nothing is detected from the URL: the system
+ * message keeps the `system` role, and an effort is sent as `reasoning_effort`, as docker-agent's
+ * adapter sends it (workaround `da-claude-needs-explicit-reasoning` in number-5).
  * @param request - The run request.
+ * @param contextWindowTokens - Each model's context window.
  * @returns the collection
  */
-export function modelsForRun(request: RunRequest): MutableModels {
+export function modelsForRun(request: RunRequest, contextWindowTokens: number): MutableModels {
   const { baseUrl, tokenVariable } = request.modelEndpoint
   const ids = [...new Set(request.team.agents.map((agent) => agent.model.id))]
-  const catalog: Model<'openai-completions'>[] = ids.map((id) => ({
-    id,
-    name: id,
-    api: 'openai-completions',
-    provider: PROVIDER_ID,
-    baseUrl,
-    input: ['text'],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    reasoning: false,
-    contextWindow: 200_000,
-    maxTokens:
-      request.team.agents.find((agent) => agent.model.id === id)?.model.outputTokens ?? 16_384
-  }))
+  const catalog: Model<'openai-completions'>[] = ids.map((id) => {
+    const agents = request.team.agents.filter((agent) => agent.model.id === id)
+    return {
+      id,
+      name: id,
+      api: 'openai-completions',
+      provider: PROVIDER_ID,
+      baseUrl,
+      input: ['text'],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      // Without it pi-ai drops the agent's thinking level, and with it the effort.
+      reasoning: agents.some((agent) => agent.model.effort !== null),
+      compat: { supportsDeveloperRole: false, supportsReasoningEffort: true, thinkingFormat: 'openai' },
+      contextWindow: contextWindowTokens,
+      maxTokens: agents.find((agent) => agent.model.outputTokens !== null)?.model.outputTokens ?? 16_384
+    }
+  })
   const models = createModels()
   models.setProvider(
     createProvider({

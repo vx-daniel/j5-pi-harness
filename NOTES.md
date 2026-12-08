@@ -7,7 +7,8 @@ Step 4 of number-5's [harness interface spec](https://github.com/Viaanix/number-
 - `src/adapters/pi-durable/`: the adapter, at the same path it would have in number-5 (`packages/harness/src/adapters/<harness>/`), so it can move there under the vendor gate unchanged.
 - `scripts/conformance.ts`: runs number-5's `CONFORMANCE_CASES` through `runConformanceCase` on this adapter. `bun run conformance [id-substring…] [--slow]`, `VERBOSE=1` prints events.
 - `scripts/durability.ts` and `scripts/host.ts`: kill-and-resume cases. Each host is its own process on a SQLite record; the scripted model and the probe's state live in the test process, so the checks see across the kill. `bun run durability [id-substring…]`.
-- number-5 is a git dependency pinned to `57e80a0` (dev, after #692). Bun runs its TypeScript from `node_modules`; its `#core/*` imports resolve through its own `package.json`. It has no `exports`, so the deep imports work but are not a published contract.
+- `test/`: `bun test`. `conformance.test.ts` runs every fast case of the suite; `adapter-edges.test.ts` covers what the suite does not reach (effort and cap on the wire, compaction, the deadline, a run that cannot start, a model failure's notice, the task list's events, redaction).
+- number-5 is a git dependency pinned to `d6af085`, the head of Viaanix/number-5#696 (the docker-agent adapter, not merged yet), for its 21st case (`attended-interrupt-while-asked`) and the event helpers it exports (`keepText`). Move the pin to `dev` once #696 merges. Bun runs number-5's TypeScript from `node_modules`; its `#core/*` imports resolve through its own `package.json`. It has no `exports`, so the deep imports work but are not a published contract.
 
 ## How the interface maps
 
@@ -20,7 +21,10 @@ Step 4 of number-5's [harness interface spec](https://github.com/Viaanix/number-
 | entry agent | the root conversation, configured with the agent's extension, model, instructions, `cwd`, `maxTurns` |
 | agent's tools | one extension per agent (`agent-<name>`); `settings.extensions: []` so nothing is selected by default |
 | server grant | one `pi-mcp` client per agent and server; each granted tool a `defineTool` named `<server>_<tool>`, the server's input schema as `parameters` |
-| task list | four in-process tools; state in memory per conversation |
+| task list | four in-process tools; state in memory per conversation; the `tool-call` hook attaches the list, titles redacted and cut as `job-events.ts` cuts them |
+| effort, output cap | `reasoning_effort` and `max_completion_tokens` in the request body; the model is marked reasoning only when an agent on it has an effort, and the system message keeps the `system` role (nothing detected from the URL) |
+| `compacted` | a `CompactionTask` `beforeCompact` hook, as docker-agent's `before_compaction`: the agent's context at its last model call, the context window the adapter gave the model, the reason |
+| `notice` | an error notice for every failed model call (`stopReason: "error"`), a warning for every pi-durable report; texts redacted (credential shapes, the run's secret values) and cut to the event limit, as are failure endings |
 | `transfer_task` | a tool creating a fresh child conversation owned by the call's task (D3), `executionMode: "sequential"` (D6), `replay: "safe"`: a rerun finds its child by `scanConversations({ ownerTaskId })` and its submission by `requestId: transfer:<taskId>` |
 | pre-approval (unattended) | `beforeTool` returns `block`; `afterTool` sees diagnostic code `blocked` and reports `refused` |
 | `model-call` | `GenerationTask.afterResponse` |
@@ -39,10 +43,12 @@ Step 4 of number-5's [harness interface spec](https://github.com/Viaanix/number-
 |---|---|
 | endings, stop mid-call, unattended refusals (6) | 6 pass |
 | delegation D1–D10 (8) | 8 pass |
-| long call, 31 min (1) | pass (1860.2 s) |
-| attended A1–A5 (5) | 5 pass |
+| long call, 31 min (1) | pass (1860.2 s), on the earlier pin |
+| attended A1–A5 (6, with `attended-interrupt-while-asked`) | 6 pass |
 
 Beyond the suite, run once as throwaway cases: more turns approved then refused (two questions, then `limit`); a sub-agent's limit refused (its task ends `limit`, the lead answers); a stop while waiting on a silent person, and while a call waits on approval (both end `stopped`, nothing hangs).
+
+`test/adapter-edges.test.ts` (7 tests) was checked the same way as the durability cases: with the model not marked reasoning, no effort reaches the wire; with `run-started` before the start, or without redaction, the failed-start test fails; without the list on the hook's event, without the model-error notice, or with the wrong compaction reason, its test fails.
 
 ### Durability (`scripts/durability.ts`)
 
@@ -63,7 +69,7 @@ Each check was shown to bite by a one-line mutation in a scratch copy: without t
 5. **A4's "more turns" is a fresh full budget.** pi-durable's `continue` starts the turn count at 0, so a yes gives the agent `turnLimit` more turns; docker-agent's gives 10. The spec says neither; one of them is a deviation until it does.
 6. **A tool question survives a restart; a turns question does not.** The tool gate is a durable park on a signal. The turns question is asked after the run or task settled, held as an in-memory promise; a durable version would park the turn loop (or the `transfer_task` call) on a signal too.
 7. **`turn-ended` is emitted for the entry agent only,** at each of its answers or interrupts, in both modes; a sub-agent's task ending is `delegation-ended`.
-8. **Not exercised by the suite:** `notice` and `compacted` events (none emitted), the deadline, telemetry, effort (passed to `thinkingLevel` unmapped).
+8. **Not exercised by the suite:** telemetry (`telemetryExport: false`), and pi-durable reports as notices (emitted, never forced). The deadline, effort, compaction, notices for model errors and the task list now have adapter tests.
 9. **Enso #863's first hazard reproduces: a killed host leaves its tool's process running.** In both kill cases one probe server was still alive 500 ms after the SIGKILL, holding its 600 s wait. Closing its stdin does not end a server busy in a call. The run tag finds it; a resumed run kills it before it starts, and every run kills what carries its tag at its end. A host killed and never resumed still leaves it: the tag only helps whoever sweeps next (the pool's container removal, today).
 10. **The second hazard reproduces without the lock: a second opener runs the work again.** It asked the model for a turn the first host was still running, and the first host died. pi-durable's SQLite storage has no cross-process locking, as its README says; the lock file closes it for one machine. A process id reused after a crash reads as alive and refuses, which is the safe side.
 11. **Resuming is not in the interface.** Capabilities say j5 does not use it, and no request field says "resume". Here a request that names an existing record resumes it, which a pool retry with the same `runId` and record directory would do too. If j5 wants it, the spec needs the rule (and docker-agent a story for it); if not, a record found at start should be refused rather than resumed.

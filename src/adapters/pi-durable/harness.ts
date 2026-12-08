@@ -20,6 +20,8 @@ import {
   defineExtension,
   defineTool,
   type Extension,
+  type CompactionSettings,
+  CompactionTask,
   GenerationTask,
   Harness as DurableHarness,
   hook,
@@ -37,14 +39,20 @@ import type { RunEnding } from '@viaanix/number-5/packages/harness/src/ending.ts
 import type { HarnessEvent } from '@viaanix/number-5/packages/harness/src/events.ts'
 import type { Harness, HarnessRun, PersonChannel } from '@viaanix/number-5/packages/harness/src/harness.ts'
 import type { RunAgent, RunRequest } from '@viaanix/number-5/packages/harness/src/run-request.ts'
+import { redactCredentialShapes, redactSecretValues } from '@viaanix/number-5/packages/core/src/credential-shapes.ts'
+import { EVENT_MESSAGE_CHARACTERS, keepText, TODO_TOOL_NAMES } from '@viaanix/number-5/packages/core/src/job-events.ts'
 
 import { EventQueue, now } from './event-queue.ts'
 import { openServers, type OpenServers } from './mcp.ts'
-import { modelsForRun, PROVIDER_ID } from './models.ts'
+import { DEFAULT_CONTEXT_WINDOW_TOKENS, modelsForRun, PROVIDER_ID } from './models.ts'
 import { Approval, PersonDesk } from './person.ts'
 import { sweepTagged } from './process-tag.ts'
 import { openRecord, type RunRecord } from './record.ts'
-import { createTodoTools } from './todos.ts'
+import { createTaskList } from './todos.ts'
+
+/** The most todo items, and title characters, an event keeps: `job-events.ts`'s own limits. */
+const MAXIMUM_EVENT_TODOS = 50
+const TODO_TITLE_CHARACTERS = 100
 
 /** The delegation tool's name, fixed by the interface (`tool-names.ts`). */
 const DELEGATION_TOOL = 'transfer_task'
@@ -116,7 +124,24 @@ class PiDurableRun {
   private deadlineTimer: ReturnType<typeof setTimeout> | undefined
   readonly ending: Promise<RunEnding>
 
-  constructor(private readonly request: RunRequest) {
+  /** Each conversation's last model call: what its context held, for `compacted`. */
+  private readonly lastUsage = new Map<ConversationId, { input: number; output: number }>()
+  /** The run's one task list, each conversation's own. */
+  private readonly taskList = createTaskList()
+  /** Redacts credential shapes and the run's secret values from every text an event or ending keeps. */
+  private readonly redact: (text: string) => string
+
+  constructor(
+    private readonly request: RunRequest,
+    private readonly options: PiDurableHarnessOptions
+  ) {
+    const values = Object.fromEntries(
+      [...request.secrets, request.modelEndpoint.tokenVariable].flatMap((name) => {
+        const value = process.env[name]
+        return value === undefined ? [] : [[name, value]]
+      })
+    )
+    this.redact = (text) => redactSecretValues(redactCredentialShapes(text), values)
     this.ending = this.run()
   }
 
@@ -152,12 +177,22 @@ class PiDurableRun {
   agentChange(agent: RunAgent): AgentChange {
     return {
       model: { provider: PROVIDER_ID, modelId: agent.model.id },
-      ...(agent.model.effort === null ? {} : { thinkingLevel: agent.model.effort as never }),
+      // No effort: pi-durable's own level, `off`, which sends none even on a model another agent reasons with.
+      ...(agent.model.effort === null ? {} : { thinkingLevel: agent.model.effort }),
       extensions: [this.extensionOf.get(agent.name)!, this.extensionOf.get('j5-events')!],
       instructions: agent.instructions,
       cwd: this.request.workingDirectory,
       maxTurns: agent.turnLimit
     }
+  }
+
+  /**
+   * A text as an event or an ending keeps it: redacted, then cut, as docker-agent's adapter does.
+   * @param text - The text.
+   * @returns what is kept
+   */
+  private keep(text: string): string {
+    return keepText(text, EVENT_MESSAGE_CHARACTERS, this.redact)
   }
 
   private push(event: HarnessEvent): void {
@@ -172,6 +207,10 @@ class PiDurableRun {
         hook(GenerationTask, {
           afterResponse: async (message, api, context) => {
             const agent = await this.resolveAgent(api, api.conversationId, context)
+            this.lastUsage.set(api.conversationId, {
+              input: message.usage.input + message.usage.cacheRead + message.usage.cacheWrite,
+              output: message.usage.output
+            })
             this.push({
               event: 'model-call',
               at: now(),
@@ -185,6 +224,34 @@ class PiDurableRun {
               },
               cost: message.usage.cost.total
             })
+            // A failed call is a model call too; its error is also reported, as docker-agent's are.
+            if (message.stopReason === 'error') {
+              this.push({
+                event: 'notice',
+                at: now(),
+                agent: agent.name,
+                level: 'error',
+                message: this.keep(message.errorMessage ?? 'the model call failed')
+              })
+            }
+          }
+        }),
+        // `compacted` as docker-agent's hooks report `before_compaction`: when a compaction begins,
+        // with what the agent's context held at its last model call.
+        hook(CompactionTask, {
+          beforeCompact: async (compaction, api, context) => {
+            const agent = await this.resolveAgent(api, api.conversationId, context)
+            const usage = this.lastUsage.get(api.conversationId) ?? { input: 0, output: 0 }
+            this.push({
+              event: 'compacted',
+              at: now(),
+              agent: agent.name,
+              inputTokens: usage.input,
+              outputTokens: usage.output,
+              contextLimit: this.options.contextWindowTokens,
+              reason: compaction.reason
+            })
+            return undefined
           }
         }),
         hook(ToolTask, {
@@ -237,7 +304,13 @@ class PiDurableRun {
               agent: (await this.resolveAgent(api, api.conversationId, context)).name,
               tool: call.name,
               outcome: refused === true ? 'refused' : result.isError === true ? 'failed' : 'ok',
-              todos: null
+              todos:
+                TODO_TOOL_NAMES.includes(call.name) && result.isError !== true
+                  ? this.taskList.listOf(api.conversationId).slice(0, MAXIMUM_EVENT_TODOS).map((todo) => ({
+                      title: keepText(todo.description, TODO_TITLE_CHARACTERS, this.redact),
+                      status: todo.status
+                    }))
+                  : null
             })
             return undefined
           }
@@ -328,10 +401,10 @@ class PiDurableRun {
     const context = BACKGROUND_CONTEXT
     const { request } = this
     const entry = this.agent(request.team.entryAgent)
-    this.push({ event: 'run-started', at: now(), agent: entry.name })
+    // `run-started` waits for the entry agent's first turn: a run that cannot start reports only its end.
     if (request.deadline !== null) {
       const left = Date.parse(request.deadline) - Date.now()
-      this.deadlineTimer = setTimeout(() => void this.stop('the deadline passed'), Math.max(0, left))
+      this.deadlineTimer = setTimeout(() => void this.stop('the run reached its deadline'), Math.max(0, left))
     }
     try {
       this.record = await openRecord(request.runId, request.recordDirectory)
@@ -347,7 +420,7 @@ class PiDurableRun {
       for (const agent of request.team.agents) {
         const tools = [...(this.servers.toolsByAgent.get(agent.name) ?? [])]
         if (agent.tools.some((grant) => grant.kind === 'task-list')) {
-          tools.push(...createTodoTools((event) => this.push(event), (id) => this.agentName(id)))
+          tools.push(...this.taskList.tools)
         }
         if (agent.delegatesTo.length > 0) {
           tools.push(this.delegationTool(agent))
@@ -358,7 +431,21 @@ class PiDurableRun {
       }
       this.durable = await DurableHarness.open(
         this.record.storage,
-        { models: modelsForRun(request), registry, settings: { extensions: [] } },
+        {
+          models: modelsForRun(request, this.options.contextWindowTokens),
+          registry,
+          settings: { extensions: [], ...(this.options.compaction === undefined ? {} : { compaction: this.options.compaction }) },
+          // A report is pi-durable's word that code of the run failed in a way it recovered from.
+          onReport: (report) => {
+            this.push({
+              event: 'notice',
+              at: now(),
+              agent: entry.name,
+              level: 'warning',
+              message: this.keep(`${report.kind}: ${String(report.error)}`)
+            })
+          }
+        },
         context
       )
       const root = await this.durable.root(context, {
@@ -372,12 +459,13 @@ class PiDurableRun {
       if (this.stopReason !== undefined) {
         return { kind: 'stopped', reason: this.stopReason }
       }
+      this.push({ event: 'run-started', at: now(), agent: entry.name })
       return await this.turns(root, entry, context)
     } catch (error) {
       if (this.stopReason !== undefined) {
         return { kind: 'stopped', reason: this.stopReason }
       }
-      return { kind: 'failed', failure: 'harness', message: String(error) }
+      return { kind: 'failed', failure: 'harness', message: this.keep(String(error)) }
     } finally {
       this.closing = true
       clearTimeout(this.deadlineTimer)
@@ -424,7 +512,7 @@ class PiDurableRun {
         return { kind: 'limit', agent: entry.name, limit: 'turns' }
       }
       if (outcome.kind === 'failed') {
-        return { kind: 'failed', failure: outcome.failure, message: outcome.message }
+        return { kind: 'failed', failure: outcome.failure, message: this.keep(outcome.message) }
       }
       if (outcome.kind === 'stopped' && !interrupted) {
         return { kind: 'stopped', reason: 'aborted' }
@@ -556,16 +644,32 @@ const CAPABILITIES: HarnessCapabilities = {
   telemetryExport: false
 }
 
+/** How the adapter is set up, beyond the request. */
+export interface PiDurableHarnessOptions {
+  /**
+   * The context window each model is given, from which pi-durable decides when to compact. The run
+   * request carries none, so it is the adapter's; small values force a compaction in a test.
+   */
+  contextWindowTokens: number
+  /** pi-durable's compaction settings; its defaults when absent. */
+  compaction?: CompactionSettings
+}
+
 /**
  * pi-durable as a j5 harness.
+ * @param options - The adapter's setup; defaults for a real run.
  * @returns the harness
  */
-export function createPiDurableHarness(): Harness {
+export function createPiDurableHarness(options: Partial<PiDurableHarnessOptions> = {}): Harness {
+  const setup: PiDurableHarnessOptions = {
+    contextWindowTokens: options.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
+    ...(options.compaction === undefined ? {} : { compaction: options.compaction })
+  }
   return {
     name: 'pi-durable',
     capabilities: CAPABILITIES,
     start(request: RunRequest): HarnessRun {
-      const run = new PiDurableRun(request)
+      const run = new PiDurableRun(request, setup)
       return {
         events: run.events,
         ending: run.ending,

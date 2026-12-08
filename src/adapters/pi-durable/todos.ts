@@ -1,68 +1,61 @@
 /**
  * The task list (`create_todo`, `create_todos`, `update_todos`, `list_todos`): one list per
- * conversation, held in memory for the spike. A durable version would keep it in a pi-durable
- * document so a restart finds it.
+ * conversation, held in memory for the spike (#5 in this repository: a document would survive a
+ * restart). The tools report nothing themselves: the `tool-call` hook reads the list once a call
+ * ends, so each call is one event.
  */
 
 import type { ConversationId, ToolRegistration } from '@earendil-works/pi-durable'
 import { defineTool } from '@earendil-works/pi-durable'
 import { arr, obj, oneOf, str } from '@earendil-works/pi-schema'
 
-import type { HarnessEvent } from '@viaanix/number-5/packages/harness/src/events.ts'
-
-import { now } from './event-queue.ts'
-
-/** The most characters a todo's title keeps in an event. */
-const TITLE_CHARACTERS = 100
-
+/** A todo's status, as the model sets it. */
 type Status = 'pending' | 'in-progress' | 'completed'
 
-interface Todo {
+/** One item of an agent's list. */
+export interface Todo {
   id: string
   description: string
   status: Status
 }
 
+/** The task-list tools, and each conversation's list as it stands. */
+export interface TaskList {
+  tools: ToolRegistration[]
+  /**
+   * A conversation's list.
+   * @param id - The conversation.
+   * @returns its items, in order
+   */
+  listOf(id: ConversationId): readonly Todo[]
+}
+
 /**
- * The task-list tools, reporting each change as a `tool-call` with the list.
- * @param push - Pushes an event.
- * @param agentName - The agent of a conversation.
- * @returns the four tools
+ * The task list's tools over lists kept per conversation.
+ * @returns the tools and the lists
  */
-export function createTodoTools(
-  push: (event: HarnessEvent) => void,
-  agentName: (id: ConversationId) => string
-): ToolRegistration[] {
+export function createTaskList(): TaskList {
   const lists = new Map<ConversationId, Todo[]>()
   const listOf = (id: ConversationId): Todo[] => {
     const list = lists.get(id) ?? []
     lists.set(id, list)
     return list
   }
-  const answer = (id: ConversationId, tool: string) => {
-    const list = listOf(id)
-    push({
-      event: 'tool-call',
-      at: now(),
-      agent: agentName(id),
-      tool,
-      outcome: 'ok',
-      todos: list.map((todo) => ({ title: todo.description.slice(0, TITLE_CHARACTERS), status: todo.status }))
-    })
-    return { output: [{ type: 'text' as const, text: JSON.stringify(list) }] }
-  }
+  const answer = (id: ConversationId) => ({
+    output: [{ type: 'text' as const, text: JSON.stringify(listOf(id)) }]
+  })
   const add = (id: ConversationId, description: string): void => {
     const list = listOf(id)
-    list.push({ id: `todo_${list.length + 1}`, description, status: 'pending' })
+    list.splice(list.length, 0, { id: `todo_${list.length + 1}`, description, status: 'pending' })
   }
-  return [
+  const tools = [
     defineTool({
       name: 'create_todo',
       description: 'Add one item to your todo list',
       parameters: obj({ description: str() }),
       execute: async (args, api) => {
         add(api.conversationId, args.description)
-        return answer(api.conversationId, 'create_todo')
+        return answer(api.conversationId)
       }
     }),
     defineTool({
@@ -73,7 +66,7 @@ export function createTodoTools(
         for (const description of args.descriptions) {
           add(api.conversationId, description)
         }
-        return answer(api.conversationId, 'create_todos')
+        return answer(api.conversationId)
       }
     }),
     defineTool({
@@ -90,14 +83,15 @@ export function createTodoTools(
             todo.status = update.status as Status
           }
         }
-        return answer(api.conversationId, 'update_todos')
+        return answer(api.conversationId)
       }
     }),
     defineTool({
       name: 'list_todos',
       description: 'Show your todo list',
       parameters: obj({}),
-      execute: async (_args, api) => answer(api.conversationId, 'list_todos')
+      execute: async (_args, api) => answer(api.conversationId)
     })
   ]
+  return { tools, listOf }
 }
