@@ -17,7 +17,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, delimiter, join } from 'node:path'
 
 import { CRAFT_PROMPT_FILE } from '@viaanix/number-5/packages/core/src/package-root.ts'
 import { effortLevelSchema } from '@viaanix/number-5/packages/core/src/job-effort.ts'
@@ -55,7 +55,10 @@ export interface TeamRequestOptions {
   mode: RunRequest['mode']
   /** Tools approved on top of the team's `permissions.allow`: a queue run's `approves`. */
   approvedTools: readonly string[]
-  /** Variables every tool process gets, e.g. J5_CLOSURE_AUDIT_DRY_RUN. */
+  /**
+   * Variables every tool process gets, e.g. J5_CLOSURE_AUDIT_DRY_RUN. Its `PATH`, or this
+   * process's, comes after the team's `bin/` directories, which the request puts first.
+   */
   environment: Record<string, string>
   runId: string
   deadline: string | null
@@ -209,6 +212,18 @@ function agentOf(agentName: string, generated: GeneratedTeam, options: TeamReque
 }
 
 /**
+ * The request's `PATH`: the team's `bin/` directories first, as number-5's launcher puts them for
+ * docker-agent, so j5's script server finds each helper by its bare name.
+ * @param manifest - The team's manifest.
+ * @param environment - The launch's variables, whose `PATH` comes next.
+ * @returns the `PATH`
+ */
+function teamPath(manifest: WorkflowManifest, environment: Record<string, string>): string {
+  const rest = environment.PATH ?? process.env.PATH ?? ''
+  return [...manifest.pathDirectories, ...(rest === '' ? [] : [rest])].join(delimiter)
+}
+
+/**
  * Converts a team's declaration and one launch's choices into a run request.
  * @param options - The team, the entry point and the launch's choices.
  * @returns the request, validated against the interface's schema
@@ -253,7 +268,7 @@ export async function buildTeamRunRequest(options: TeamRequestOptions): Promise<
     team: { agents, entryAgent: entryPoint.agent },
     message,
     workingDirectory,
-    environment: options.environment,
+    environment: { ...options.environment, PATH: teamPath(manifest, options.environment) },
     secrets: [],
     modelEndpoint: options.modelEndpoint,
     deadline: options.deadline,

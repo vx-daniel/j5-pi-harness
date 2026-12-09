@@ -155,7 +155,11 @@ describe('cleanup-crew as a run request', () => {
  * @param cwd - Its working directory.
  * @returns the client
  */
-async function connectGrant(grant: ToolGrant & { kind: 'server' }, cwd: string): Promise<Client> {
+async function connectGrant(
+  grant: ToolGrant & { kind: 'server' },
+  cwd: string,
+  requestEnvironment: Record<string, string> = {}
+): Promise<Client> {
   if (grant.connection.transport !== 'command') {
     throw new Error('a command server was expected')
   }
@@ -165,7 +169,9 @@ async function connectGrant(grant: ToolGrant & { kind: 'server' }, cwd: string):
       command: grant.connection.program,
       args: grant.connection.arguments,
       cwd,
-      env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...grant.connection.environment }
+      // As the adapter starts it (mcp.ts): this process's PATH and HOME, then the request's
+      // variables, then the grant's own.
+      env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...requestEnvironment, ...grant.connection.environment }
     })
   )
   return client
@@ -190,6 +196,29 @@ describe("the converted grants start j5's servers", () => {
     const client = await connectGrant(script, mkdtempSync(join(tmpdir(), 'script-')))
     try {
       expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['closure_audit_item'])
+    } finally {
+      await client.close()
+    }
+  })
+
+  // Catches a script tool that cannot find its helper: j5's script server runs it by its bare
+  // name, so the team's bin/ must come first on the request's PATH (exit 127 otherwise).
+  test("a script tool runs the team's helper from the request's PATH", async () => {
+    const manifest = teamManifest('issue-team')
+    const agentModelIds = Object.fromEntries(Object.keys(readTeamDeclaration(manifest).agents).map((name) => [name, 'm']))
+    const request = await buildTeamRunRequest(
+      options({ manifest, entryPoint: 'work-issue', agentModelIds, parameters: { issue: '1' }, environment: {} })
+    )
+    const script = serverGrant(agentOf(request, 'root').tools, 'script')
+    if (script === undefined) {
+      throw new Error('no script grant')
+    }
+    const client = await connectGrant(script, mkdtempSync(join(tmpdir(), 'helper-')), request.environment)
+    try {
+      expect(text(await client.callTool({ name: 'recorded_tests', arguments: {} }))).toMatchObject({
+        isError: false,
+        text: expect.stringContaining('No test commands are recorded')
+      })
     } finally {
       await client.close()
     }
