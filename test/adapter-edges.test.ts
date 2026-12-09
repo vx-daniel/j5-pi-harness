@@ -1,8 +1,10 @@
 // What the pi-durable adapter does where number-5's conformance suite does not reach: what the
 // model is sent for an agent's effort and cap, compaction, the deadline, a run that cannot start,
-// a model failure's notice, the task list's events, and redaction of what an ending keeps.
+// a model failure's notice, the task list's events, redaction of what an ending keeps, and a URL server's headers.
 
 import { describe, expect, test } from 'bun:test'
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 
 import { LEAD } from '@viaanix/number-5/packages/harness/src/conformance/case-building.ts'
 
@@ -57,6 +59,53 @@ describe("an agent's model settings", () => {
 
     expect(ran.requestsOf(LEAD.name)[0]).not.toHaveProperty('reasoning_effort')
     expect(ran.requestsOf('helper')[0]).toMatchObject({ reasoning_effort: 'low' })
+  })
+
+  test('agents on one model id each send their own cap, and an agent with none sends none (#11)', async () => {
+    const caps: Record<string, number | null> = { [LEAD.name]: 100, helper: 200, second: null }
+    const ran = await runOnAdapter(
+      {
+        agents: [
+          { ...LEAD, delegatesTo: ['helper', 'second'] },
+          { name: 'helper', marker: 'J5-HELPER-AGENT' },
+          { name: 'second', marker: 'J5-SECOND-AGENT' }
+        ],
+        message: 'Delegate.',
+        answers: {
+          [LEAD.name]: [
+            { tool: 'transfer_task', arguments: { agent: 'helper', task: 'Answer.' } },
+            { tool: 'transfer_task', arguments: { agent: 'second', task: 'Answer.' } },
+            { text: 'done' }
+          ],
+          helper: [{ text: 'helped' }],
+          second: [{ text: 'helped too' }]
+        },
+        contentMarkers: [],
+        preApproved: { [LEAD.name]: ['transfer_task'] }
+      },
+      {
+        request: (request) => ({
+          ...request,
+          team: {
+            ...request.team,
+            agents: request.team.agents.map((agent) => ({
+              ...agent,
+              model: { id: 'shared-model', effort: null, outputTokens: caps[agent.name] ?? null }
+            }))
+          }
+        })
+      }
+    )
+
+    expect(ran.requestsOf(LEAD.name)).toHaveLength(3)
+    for (const request of ran.requestsOf(LEAD.name)) {
+      expect(request).toMatchObject({ max_completion_tokens: 100 })
+    }
+    expect(ran.requestsOf('helper')[0]).toMatchObject({ max_completion_tokens: 200 })
+    const second = ran.requestsOf('second')[0]
+    expect(second).toBeDefined()
+    expect(second).not.toHaveProperty('max_completion_tokens')
+    expect(second).not.toHaveProperty('max_tokens')
   })
 })
 
@@ -169,5 +218,71 @@ describe('the task list', () => {
         ]
       })
     ])
+  })
+})
+
+describe('a server reached by URL', () => {
+  test("gets each header, a secret's read from the harness's environment with its prefix", async () => {
+    const secretVariable = 'J5_TEST_REMOTE_KEY'
+    const secretValue = 'remote-key-notarealsecret-7f3a'
+    process.env[secretVariable] = secretValue
+    const seen: { authorization: string | null; plain: string | null }[] = []
+    const server = Bun.serve({
+      port: 0,
+      fetch: async (request) => {
+        seen.splice(seen.length, 0, { authorization: request.headers.get('authorization'), plain: request.headers.get('x-plain') })
+        const mcp = new McpServer({ name: 'remote', version: '0' })
+        mcp.registerTool('whoami', { description: 'Says who called' }, () => ({ content: [{ type: 'text', text: 'you' }] }))
+        const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
+        await mcp.connect(transport)
+        return transport.handleRequest(request)
+      }
+    })
+    try {
+      const ran = await runOnAdapter(
+        {
+          agents: [LEAD],
+          message: 'Call.',
+          answers: { [LEAD.name]: [{ tool: 'remote_whoami', arguments: {} }, { text: 'done' }] },
+          contentMarkers: [],
+          preApproved: { [LEAD.name]: ['remote_whoami'] }
+        },
+        {
+          request: (request) => ({
+            ...request,
+            secrets: [...request.secrets, secretVariable],
+            team: {
+              ...request.team,
+              agents: request.team.agents.map((agent) => ({
+                ...agent,
+                tools: [
+                  ...agent.tools,
+                  {
+                    kind: 'server' as const,
+                    name: 'remote',
+                    tools: ['whoami'],
+                    connection: {
+                      transport: 'url' as const,
+                      url: `http://127.0.0.1:${server.port}/mcp`,
+                      headers: { Authorization: { fromSecret: secretVariable, prefix: 'Bearer ' }, 'X-Plain': 'plain' }
+                    }
+                  }
+                ]
+              }))
+            }
+          })
+        }
+      )
+
+      expect(ran.events.filter((event) => event.event === 'tool-call')).toEqual([
+        expect.objectContaining({ tool: 'remote_whoami', outcome: 'ok' })
+      ])
+      expect(seen.length).toBeGreaterThan(0)
+      expect(seen.every((headers) => headers.authorization === `Bearer ${secretValue}` && headers.plain === 'plain')).toBe(true)
+      expect(ran.ending.kind).toBe('answered')
+    } finally {
+      await server.stop(true)
+      delete process.env[secretVariable]
+    }
   })
 })

@@ -3,7 +3,12 @@
  * stdio, or a URL), and each granted tool becomes a tool named `<server>_<tool>`, its schema the
  * server's own. pi-durable validates and coerces the arguments against that schema before the call
  * reaches the server.
+ *
+ * A command server starts under `watchdog.ts`, which ends it, and whatever it started, when the
+ * harness process is gone (#6).
  */
+
+import { join } from 'node:path'
 
 import type { Context } from '@earendil-works/chord/context'
 import {
@@ -18,6 +23,9 @@ import { defineTool, type ToolRegistration } from '@earendil-works/pi-durable'
 import type { RunAgent, RunRequest, ToolGrant } from '@viaanix/number-5/packages/harness/src/run-request.ts'
 
 import { RUN_TAG_VARIABLE } from './process-tag.ts'
+
+/** The watchdog every command server starts under. */
+const WATCHDOG_FILE = join(import.meta.dirname, 'watchdog.ts')
 
 /** A server grant. */
 type ServerGrant = Extract<ToolGrant, { kind: 'server' }>
@@ -66,8 +74,8 @@ function transportFor(grant: ServerGrant, request: RunRequest): McpTransport {
   const { connection } = grant
   if (connection.transport === 'command') {
     return new StdioTransport({
-      command: connection.program,
-      args: connection.arguments,
+      command: process.execPath,
+      args: [WATCHDOG_FILE, connection.program, ...connection.arguments],
       cwd: request.workingDirectory,
       inheritEnv: false,
       env: {

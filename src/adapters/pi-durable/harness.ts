@@ -222,6 +222,21 @@ class PiDurableRun {
             recordChatInput(context.telemetry, request.messages)
             return undefined
           },
+          // The cap is the agent's, not the model entry's: agents on one model id may have
+          // different caps (#11). An agent with none sends none, so the model's own applies, as
+          // docker-agent's adapter leaves out `max_tokens`.
+          beforeProviderRequest: async (request, api, context) => {
+            if (request.model.api !== 'openai-completions') {
+              return undefined
+            }
+            // pi-ai's openai-completions API builds the body as a chat-completions parameter object.
+            const payload = request.payload as Record<string, unknown>
+            const agent = await this.resolveAgent(api, api.conversationId, context)
+            const { max_tokens: _maxTokens, max_completion_tokens: _maxCompletionTokens, ...rest } = payload
+            const field = 'max_tokens' in payload ? 'max_tokens' : 'max_completion_tokens'
+            const cap = agent.model.outputTokens
+            return { payload: cap === null ? rest : { ...rest, [field]: cap } }
+          },
           afterResponse: async (message, api, context) => {
             const agent = await this.resolveAgent(api, api.conversationId, context)
             recordChatOutput(context.telemetry, message)

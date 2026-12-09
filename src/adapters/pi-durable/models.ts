@@ -42,7 +42,9 @@ export function modelsForRun(request: RunRequest, contextWindowTokens: number): 
       reasoning: agents.some((agent) => agent.model.effort !== null),
       compat: { supportsDeveloperRole: false, supportsReasoningEffort: true, thinkingFormat: 'openai' },
       contextWindow: contextWindowTokens,
-      maxTokens: agents.find((agent) => agent.model.outputTokens !== null)?.model.outputTokens ?? 16_384
+      // Not the cap on the wire: the harness sets each agent's own per request (#11). pi-ai reads
+      // this as the model's output ceiling, so no agent's cap may be above it.
+      maxTokens: Math.max(16_384, ...agents.flatMap((agent) => (agent.model.outputTokens === null ? [] : [agent.model.outputTokens])))
     }
   })
   const models = createModels()
