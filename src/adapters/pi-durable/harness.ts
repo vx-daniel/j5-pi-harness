@@ -30,7 +30,9 @@ import {
   type SettledSubmissionRecord,
   ToolTask,
   type ToolRegistration,
-  createRegistry
+  createRegistry,
+  UsageDoc,
+  type UsageState
 } from '@earendil-works/pi-durable'
 import { obj, opt, str } from '@earendil-works/pi-schema'
 
@@ -79,6 +81,33 @@ const AgentNameDoc = defineDoc<{ name: string }>({
   initial: () => ({ name: '' }),
   checkpointWhen: () => false
 })
+
+/** A model spend in the counters a `model-call` event reports. */
+interface Spend {
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  cost: number
+}
+
+/**
+ * A conversation's model spend as pi-durable's ledger (`pi.usage`) holds it: every assistant
+ * response and every compaction summarization attempt, summed over models.
+ * @param ledger - The conversation's `pi.usage`, if it has one.
+ * @returns the sum
+ */
+function ledgerSpend(ledger: Readonly<UsageState> | undefined): Spend {
+  const spend: Spend = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }
+  for (const usage of Object.values(ledger?.models ?? {})) {
+    spend.input += usage.input
+    spend.output += usage.output
+    spend.cacheRead += usage.cacheRead
+    spend.cacheWrite += usage.cacheWrite
+    spend.cost += usage.cost.total
+  }
+  return spend
+}
 
 /** How a delegated task or the run ended, before it becomes an ending or a report. */
 type Settled =
@@ -136,6 +165,12 @@ class PiDurableRun {
 
   /** Each conversation's last model call: what its context held, for `compacted`. */
   private readonly lastUsage = new Map<ConversationId, { input: number; output: number }>()
+  /**
+   * Each conversation's model spend this process has reported, to find in the ledger what no
+   * response hook saw: a compaction's summary call (#10). Unset until the conversation is first
+   * seen here; the ledger at that point is the baseline.
+   */
+  private readonly reported = new Map<ConversationId, Spend>()
   /** The run's one task list, each conversation's own. */
   private readonly taskList = createTaskList()
   /** Redacts credential shapes and the run's secret values from every text an event or ending keeps. */
@@ -173,6 +208,32 @@ class PiDurableRun {
     const agent = this.agent(name === undefined || name === '' ? this.request.team.entryAgent : name)
     this.agentOf.set(conversationId, agent)
     return agent
+  }
+
+  /**
+   * Reports as one `model-call` of the conversation's agent whatever its ledger holds beyond what
+   * this process reported: the compaction summary calls since the last check, which reach no
+   * response hook. The first check of a conversation in this process only sets the baseline, so a
+   * summary call cut off by a host's death before a resume goes unreported.
+   */
+  private async reportUnseenSpend(reader: DocumentReader, conversationId: ConversationId, context: Context): Promise<void> {
+    const ledger = ledgerSpend(await reader.snapshot(UsageDoc, conversationId, context))
+    const reported = this.reported.get(conversationId)
+    this.reported.set(conversationId, ledger)
+    if (reported === undefined) {
+      return
+    }
+    const unseen = {
+      input: ledger.input - reported.input,
+      output: ledger.output - reported.output,
+      cachedInput: ledger.cacheRead - reported.cacheRead,
+      cacheWrite: ledger.cacheWrite - reported.cacheWrite
+    }
+    if (unseen.input + unseen.output + unseen.cachedInput + unseen.cacheWrite <= 0) {
+      return
+    }
+    const agent = await this.resolveAgent(reader, conversationId, context)
+    this.push({ event: 'model-call', at: now(), agent: agent.name, model: agent.model.id, usage: unseen, cost: ledger.cost - reported.cost })
   }
 
   private agent(name: string): RunAgent {
@@ -218,6 +279,8 @@ class PiDurableRun {
           // Each model request's phase span names its agent; pi-ai's request span is its child.
           beforeRequest: async (request, api, context) => {
             const agent = await this.resolveAgent(api, api.conversationId, context)
+            // A compaction since the last request (a threshold one runs just before this) spent a call.
+            await this.reportUnseenSpend(api, api.conversationId, context)
             context.telemetry.setAttributes({ [AGENT_ATTRIBUTE]: agent.name })
             recordChatInput(context.telemetry, request.messages)
             return undefined
@@ -240,6 +303,14 @@ class PiDurableRun {
           afterResponse: async (message, api, context) => {
             const agent = await this.resolveAgent(api, api.conversationId, context)
             recordChatOutput(context.telemetry, message)
+            const reported = this.reported.get(api.conversationId)
+            if (reported !== undefined) {
+              reported.input += message.usage.input
+              reported.output += message.usage.output
+              reported.cacheRead += message.usage.cacheRead
+              reported.cacheWrite += message.usage.cacheWrite
+              reported.cost += message.usage.cost.total
+            }
             this.lastUsage.set(api.conversationId, {
               input: message.usage.input + message.usage.cacheRead + message.usage.cacheWrite,
               output: message.usage.output
@@ -417,6 +488,7 @@ class PiDurableRun {
           }
         )
         this.openTasks.delete(api.callId)
+        await this.reportUnseenSpend(this.durable!, childId, context)
         if (outcome.kind === 'limit') {
           this.push({ event: 'limit-reached', at: now(), agent: sub.name, limit: 'turns' })
         }
@@ -555,6 +627,7 @@ class PiDurableRun {
       const interrupted = this.interrupting
       this.interrupting = false
       const outcome: Settled = interrupted ? { kind: 'stopped' } : await this.settle(settled, context)
+      await this.reportUnseenSpend(this.durable!, root.id, context)
       if (outcome.kind === 'limit') {
         if (await this.askTurns(entry.name)) {
           draft = { type: 'continue' }

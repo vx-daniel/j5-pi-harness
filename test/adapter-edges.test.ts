@@ -110,7 +110,7 @@ describe("an agent's model settings", () => {
 })
 
 describe('compaction', () => {
-  test('each compaction is one compacted event with its reason and limit, and the agent goes on from the summary', async () => {
+  test('each compaction is one compacted event with its reason and limit, its summary call a model-call, and the agent goes on from the summary', async () => {
     const ran = await runOnAdapter(
       {
         agents: [{ ...LEAD, taskList: true }],
@@ -135,6 +135,15 @@ describe('compaction', () => {
     ])
     // The request after the compaction no longer holds the original message, only the summary of it.
     expect(JSON.stringify(lead.at(-1))).not.toContain('"Work."')
+    // Three calls reach the model: the tool call, the summary (#10), the answer; each a model-call
+    // of the lead with the stand-in's usage, the summary's after the compaction began.
+    const kinds = ran.events.flatMap((event) => (event.event === 'model-call' || event.event === 'compacted' ? [event.event] : []))
+    expect(kinds).toEqual(['model-call', 'compacted', 'model-call', 'model-call'])
+    expect(ran.events.filter((event) => event.event === 'model-call')).toEqual(
+      Array.from({ length: 3 }, () =>
+        expect.objectContaining({ agent: LEAD.name, usage: { input: 8, output: 5, cachedInput: 2, cacheWrite: 0 } })
+      )
+    )
   })
 })
 
