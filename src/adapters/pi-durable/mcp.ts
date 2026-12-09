@@ -21,6 +21,7 @@ import {
 import { defineTool, type ToolRegistration } from '@earendil-works/pi-durable'
 
 import type { RunAgent, RunRequest, ToolGrant } from '@viaanix/number-5/packages/harness/src/run-request.ts'
+import { grantedToolName } from '@viaanix/number-5/packages/harness/src/tool-names.ts'
 
 import { RUN_TAG_VARIABLE } from './process-tag.ts'
 
@@ -121,7 +122,7 @@ async function openGrant(
       throw new Error(`the ${grant.name} server offers no tool '${name}'`)
     }
     return defineTool({
-      name: `${grant.name}_${name}`,
+      name: grantedToolName(grant, name),
       description: tool.description ?? name,
       parameters: tool.inputSchema as object,
       execute: async (args, _api, context: Context) => {
