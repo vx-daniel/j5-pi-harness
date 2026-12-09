@@ -7,7 +7,8 @@
  *
  * Cases:
  * - kill-mid-call: the interrupted call is not run again; the model is not asked again for what it
- *   already answered; nothing the dead host started survives the resumed run.
+ *   already answered; nothing the dead host started lives 3 s past the kill (#6), nor past the
+ *   resumed run.
  * - kill-mid-delegation: the same inside a sub-agent's task; the task neither starts twice nor over.
  * - second-opener: a second host on a record a live host holds refuses; the first runs on.
  *
@@ -170,18 +171,38 @@ function isRunning(processId: number): boolean {
   }
 }
 
+/** How long a killed host's processes may take to end: the watchdog checks four times a second. */
+const ORPHAN_LIMIT_MILLISECONDS = 3_000
+
 /**
- * Kills the first host in the middle of the probe's wait, then resumes on a second host.
+ * The run's processes still alive, the probe's and every one carrying the run's tag.
  * @param setup - The case.
- * @returns what the second host did, and the probe processes left alive by the kill
+ * @returns their ids
+ */
+function aliveProcesses(setup: Setup): number[] {
+  return [...new Set([...probeProcesses(setup).filter(isRunning), ...taggedProcesses(setup.request.runId)])]
+}
+
+/**
+ * Kills the first host in the middle of the probe's wait, waits for its processes to end on their
+ * own (#6: a host that is never resumed must not leave them), then resumes on a second host.
+ * @param setup - The case.
+ * @returns what the second host did, and the processes still alive when the wait ran out
  */
 async function killThenResume(setup: Setup): Promise<{ resumed: HostResult; survivors: number[] }> {
   const first = startHost(setup)
   await waitForFile(setup.waitingFile)
+  if (aliveProcesses(setup).length === 0) {
+    throw new Error('no process of the run was alive before the kill: the check would prove nothing')
+  }
   first.kill('SIGKILL')
   await first.exited
-  await Bun.sleep(500)
-  const survivors = probeProcesses(setup).filter(isRunning)
+  const until = Date.now() + ORPHAN_LIMIT_MILLISECONDS
+  let survivors = aliveProcesses(setup)
+  while (survivors.length > 0 && Date.now() < until) {
+    await Bun.sleep(100)
+    survivors = aliveProcesses(setup)
+  }
   rmSync(setup.waitingFile)
   const resumed = await finish(startHost(setup))
   return { resumed, survivors }
@@ -239,7 +260,10 @@ const CASES: DurabilityCase[] = [
         if (!(lead[1] ?? '').includes('interrupted')) {
           problems.push("the lead's second request does not say the call was interrupted")
         }
-        return { problems, seen: `probe processes alive after the kill, before the resume: ${survivors.length}` }
+        if (survivors.length > 0) {
+          problems.push(`processes of the killed host were alive ${ORPHAN_LIMIT_MILLISECONDS} ms after the kill: ${survivors.join(', ')}`)
+        }
+        return { problems, seen: `processes alive ${ORPHAN_LIMIT_MILLISECONDS} ms after the kill: ${survivors.length}` }
       } finally {
         sweepTagged(setup.request.runId)
         await setup.stopModel()
@@ -281,7 +305,10 @@ const CASES: DurabilityCase[] = [
         if (attributed.join() !== 'helper,lead') {
           problems.push(`the resumed host's model calls were attributed to ${attributed.join(', ')}, not helper, lead`)
         }
-        return { problems, seen: `probe processes alive after the kill, before the resume: ${survivors.length}` }
+        if (survivors.length > 0) {
+          problems.push(`processes of the killed host were alive ${ORPHAN_LIMIT_MILLISECONDS} ms after the kill: ${survivors.join(', ')}`)
+        }
+        return { problems, seen: `processes alive ${ORPHAN_LIMIT_MILLISECONDS} ms after the kill: ${survivors.length}` }
       } finally {
         sweepTagged(setup.request.runId)
         await setup.stopModel()
