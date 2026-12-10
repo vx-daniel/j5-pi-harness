@@ -67,7 +67,7 @@ Each check was shown to bite by a one-line mutation in a scratch copy: without t
 ## Findings
 
 1. **pi-mcp's default request timeout is 30 s.** A j5 shell call that runs a test suite would come back as a timeout. The adapter sets `requestTimeoutMs` to the largest timer value; the bound stays j5's servers' and the run's deadline.
-2. **pi-ai's `usage.input` excludes cached tokens.** The scripted model reports 10 prompt tokens, 2 cached; the event carries `input: 8, cachedInput: 2`. Whether j5's `input` means with or without the cached part is not stated in `job-events.ts`; the docker-agent adapter must agree, or per-agent token counts differ by harness.
+2. **`usage.input` excludes cached tokens, on both harnesses (measured 2026-12-09).** pi-ai's `usage.input` leaves out cached reads and cache writes: the scripted model's 10 prompt tokens with 2 cached arrive as `input: 8, cachedInput: 2`. The real closure-audit run (finding 29) shows the same on number-5's docker-agent adapter: 56 input against 162,243 cached, where pi-durable had 54 against 160,983. So per-agent counts agree across the two harnesses; `job-events.ts` should still say that `input` is the uncached part, or a dashboard reading it as the whole prompt undercounts by three orders of magnitude.
 3. **A sub-agent stopped mid-task never returns from `transfer_task`.** Its `delegation-ended` is reported from the lead call's `afterTool`, which runs after the sub-agent's own abort reports because pi-durable aborts bottom-up; pushing it from the tool's `catch` put it before the sub-agent's last `tool-call`.
 4. **A tool call cut off by a stop reports `failed`.** The interface's tool outcomes have no `stopped`; worth deciding whether it should.
 5. **A4's "more turns" is a fresh full budget.** pi-durable's `continue` starts the turn count at 0, so a yes gives the agent `turnLimit` more turns; docker-agent's gives 10. The spec says neither; one of them is a deviation until it does.
@@ -94,8 +94,30 @@ Each check was shown to bite by a one-line mutation in a scratch copy: without t
 26. **Every team converts (2026-12-09).** With j5's own servers (Viaanix/number-5#689) all seven teams and their twelve entry points convert, and number-5's team check finds nothing in any. A team with writes and a shell (issue-team, cleanup-crew, test-quality) gets `files_write`, `files_edit` and `shell_run`, its deny patterns in the shell server's `J5_SHELL_DENY`. A remote server (a job's GitHub server, the build's browser) is refused: neither is part of a local launch. Until 2026-12-09 only closure-audit, pr-reviewer and triage converted, through read-only stand-ins.
 27. **Tool names match the instructions (fixed).** The stand-ins offered `files_read_file` and `script_closure_audit_item` where the instructions said `read_file` and `closure_audit_item`. Since #689 every team's instructions name `files_*` and `shell_run`, and a server grant with `prefix: false` (Viaanix/number-5#709) offers the script tools by their own names on every harness; this adapter and docker-agent's name a granted tool through number-5's `grantedToolName`. The converter takes the pre-approvals from the generated allow list, which already holds those names.
 28. **j5 assembles what docker-agent added itself, in an order docker-agent does not document.** Under the interface the instructions are one text: the instruction files, the `prompt_files` found in the checkout's root (where docker-agent looks for them is not checked), the environment block (`add_environment_info`, reworded), then the j5-craft skill a launch passes with `--prompt-file`. The order is a choice; docker-agent's is unmeasured.
-29. **No real-model run yet.** The converted closure-audit request is schema-valid and its tools answer over MCP; the run through pi-switchboard (`bun scripts/run-team.ts closure-audit audit since=week output=report --approve github_publish_closure_audit --env J5_CLOSURE_AUDIT_DRY_RUN=1`) waits for a reachable proxy.
+29. **A real-model run, against docker-agent on the same request (2026-12-09).** closure-audit's `audit` for `Viaanix/j5-sandbox`'s last week, through the pool's pi-switchboard (on j5-ops-01, reached through an SSH tunnel), `J5_CLOSURE_AUDIT_DRY_RUN=1`, `transfer_task` and the publish approved: `bun scripts/run-team.ts closure-audit audit since=week output=report --approve github_publish_closure_audit --approve transfer_task --env J5_CLOSURE_AUDIT_DRY_RUN=1 --cwd <clone> --record <dir>`. The same printed request then ran through number-5's docker-agent adapter (v1.161.0). Both answered with the same verdicts (6 closed issues: 5 complete, 1 not planned and not checked):
+
+   | | pi-durable | docker-agent |
+   |---|---|---|
+   | delegations, each answered | 5 | 5 |
+   | tool calls, all `ok` | 15 | 16 (one more `files_list`) |
+   | model calls | 21 | 22 |
+   | input / cached / cache-write / output tokens | 54 / 160,983 / 25,759 / 3,842 | 56 / 162,243 / 44,919 / 4,105 |
+   | wall time | 50 s | 51 s |
+
+   Every event named its agent; no notice; no process of the run was left. The script tools found the team's helpers on the request's `PATH`. Unexplained from one run: docker-agent's cache writes are 74% higher. Delegation needs `transfer_task` pre-approved in an unattended run under the interface; closure-audit's `workflow.yaml` has no queue, so nothing in the team declares it, and docker-agent's own attended launch never needed it.
 30. **An answer keeps a secret's value.** The `answered` ending's text is passed on as the model wrote it, here and in docker-agent's adapter (`state.reader.answer()`); only events and failure messages are redacted. The spec says the harness never records a secret, and does not say whether the answer, which j5 posts, is cut or redacted (its open question on cutting a report). Found writing the URL-header test.
+31. **issue-team on both harnesses, on the same build (2026-12-09).** `work-issue` on a sandbox issue made for it (Viaanix/j5-sandbox#99: a `node --test` test that `db/init.sql` seeds three fruits, apple red), through the pool's switchboard, the root on Opus at high and the builder on Sonnet as #707 set them. The printed request had `github_commit_changes`, `github_publish` and `github_record_review` taken out of its pre-approvals, so nothing could reach GitHub, and ran on each harness in its own clone of the same commit:
+
+   | | pi-durable | docker-agent v1.161.0 |
+   |---|---|---|
+   | shape | read the issue, delegate to the builder, run the tests, stop at the refused commit | the same |
+   | tool calls (one `refused`, the rest `ok`) | 20 | 25 |
+   | root's model calls / output tokens | 12 / 4,619 | 22 / 8,246 |
+   | builder's model calls / output tokens | 3 / 1,810 | 3 / 1,561 |
+   | wall time | 61 s | 97 s |
+   | the test written | passes; catches apple green and a missing fruit | the same |
+
+   Neither tried to get around the refused commit, and both said why they stopped. `shell_run` went through j5's shell server on both. The tester and the reviewer never ran: the procedure reviews a commit, and there was none. The root's extra calls on docker-agent are one run's difference, not a finding. Two things for number-5: issue-team's shared prompt (`how-you-run.md`) says "You are a native docker-agent agent", which a pi-durable agent is told too; and the prompt carries the checkout's path, so a request printed for one directory and run in another tells its agents the wrong one (seen here by retargeting the printed request; the converter itself writes the right one).
 
 ### Telemetry tests (`test/telemetry-*.test.ts`)
 
@@ -108,4 +130,4 @@ pi-telemetry's adapter conformance suite (14 cases: capabilities, links, propaga
 1. Decide finding 11 in the spec before building more on resume.
 2. Telemetry: one trace per job, if linked traces turn out not to serve (re-parent each task's spans under the run); the relay with a JSON body (finding 21).
 3. Done (2026-12-09): j5's files, shell and script servers are the grants, through number-5's generator; the stand-ins are gone. The servers' commands inherit the run tag like any command server's.
-4. The real-model run of closure-audit (finding 29); compare its events, delegations and ending with a docker-agent run of the same window.
+4. Done (findings 29 and 31): closure-audit and issue-team on real models, each against docker-agent on the same request. Next: issue-team with commit and publish allowed, which needs a run's branch target (`J5_RUN_*`) that only j5's launcher makes today.
