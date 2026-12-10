@@ -106,18 +106,22 @@ Each check was shown to bite by a one-line mutation in a scratch copy: without t
 
    Every event named its agent; no notice; no process of the run was left. The script tools found the team's helpers on the request's `PATH`. Unexplained from one run: docker-agent's cache writes are 74% higher. Delegation needs `transfer_task` pre-approved in an unattended run under the interface; closure-audit's `workflow.yaml` has no queue, so nothing in the team declares it, and docker-agent's own attended launch never needed it.
 30. **An answer keeps a secret's value.** The `answered` ending's text is passed on as the model wrote it, here and in docker-agent's adapter (`state.reader.answer()`); only events and failure messages are redacted. The spec says the harness never records a secret, and does not say whether the answer, which j5 posts, is cut or redacted (its open question on cutting a report). Found writing the URL-header test.
-31. **issue-team on both harnesses, on the same build (2026-12-09).** `work-issue` on a sandbox issue made for it (Viaanix/j5-sandbox#99: a `node --test` test that `db/init.sql` seeds three fruits, apple red), through the pool's switchboard, the root on Opus at high and the builder on Sonnet as #707 set them. The printed request had `github_commit_changes`, `github_publish` and `github_record_review` taken out of its pre-approvals, so nothing could reach GitHub, and ran on each harness in its own clone of the same commit:
+31. **issue-team on both harnesses, on the same build (2026-12-09).** `work-issue` on a sandbox issue made for it (Viaanix/j5-sandbox#99: a `node --test` test that `db/init.sql` seeds three fruits, apple red), through the pool's switchboard, the root and the reviewer on Opus, the builder and the tester on Sonnet, as #707 set them. Each harness ran the same request in its own clone of the same commit, twice:
+
+   - **First, with no write approved** (`github_commit_changes`, `github_publish` and `github_record_review` taken out of the pre-approvals). Both read the issue, had the builder write the test, ran it, and stopped at the refused commit: 20 and 25 tool calls, 61 and 97 s. The tester and the reviewer never ran, since the procedure reviews a commit.
+   - **Then with a branch target and every write but `publish`.** `readRunBranchTarget` reads five variables (`J5_RUN_REPOSITORY`, `J5_RUN_BRANCH`, `J5_RUN_BASE`, `J5_RUN_BASE_COMMIT`, `J5_RUN_CLONE_DIRECTORY`), passed with `--env`; `commit_changes` commits only in the run's private clone (one read-only fetch from GitHub) and `record_review` writes a file beside it, so with `publish` unapproved nothing reaches GitHub (checked: no branch, no pull request). Printed once per clone, so each prompt names its own checkout:
 
    | | pi-durable | docker-agent v1.161.0 |
    |---|---|---|
-   | shape | read the issue, delegate to the builder, run the tests, stop at the refused commit | the same |
-   | tool calls (one `refused`, the rest `ok`) | 20 | 25 |
-   | root's model calls / output tokens | 12 / 4,619 | 22 / 8,246 |
-   | builder's model calls / output tokens | 3 / 1,810 | 3 / 1,561 |
-   | wall time | 61 s | 97 s |
-   | the test written | passes; catches apple green and a missing fruit | the same |
+   | rounds | builder, tester, reviewer | builder, tester, reviewer, then tester and reviewer again |
+   | commits in the private clone | 1 | 3 |
+   | the review recorded | Approve-with-nits, for the final head | Approve-with-nits, for the final head (3 recorded) |
+   | tool calls | 41 (1 `refused`: publish) | 63 (1 `refused`: publish; 1 `failed`: a reviewer's `git_show_file`) |
+   | model calls / output tokens: root, reviewer, tester, builder | 19 / 9,905, 5 / 3,522, 4 / 1,874, 4 / 1,801 | 40 / 15,170, 9 / 12,372, 9 / 7,312, 4 / 1,291 |
+   | wall time | 162 s | 335 s |
+   | the test | 30 lines; passes; catches apple green and a missing fruit | 63 lines; the same |
 
-   Neither tried to get around the refused commit, and both said why they stopped. `shell_run` went through j5's shell server on both. The tester and the reviewer never ran: the procedure reviews a commit, and there was none. The root's extra calls on docker-agent are one run's difference, not a finding. Two things for number-5: issue-team's shared prompt (`how-you-run.md`) says "You are a native docker-agent agent", which a pi-durable agent is told too; and the prompt carries the checkout's path, so a request printed for one directory and run in another tells its agents the wrong one (seen here by retargeting the printed request; the converter itself writes the right one).
+   Both commits also add a one-line `.gitignore` (`node_modules/`), which the issue did not ask for. Neither tried to get around the refused publish. Both read the comment that reopened #99 for this run ("nothing is published") and cited it, so they took the refusal more calmly than a real build would. docker-agent's second round is one run's difference: with one run each it cannot be told apart from the model's own variance. Two things for number-5: issue-team's shared prompt (`how-you-run.md`) says "You are a native docker-agent agent", which a pi-durable agent is told too; and the prompt carries the checkout's path, so a request printed for one directory and run in another tells its agents the wrong one (the first pair, retargeted after printing; the converter itself writes the right one).
 
 ### Telemetry tests (`test/telemetry-*.test.ts`)
 
@@ -130,4 +134,4 @@ pi-telemetry's adapter conformance suite (14 cases: capabilities, links, propaga
 1. Decide finding 11 in the spec before building more on resume.
 2. Telemetry: one trace per job, if linked traces turn out not to serve (re-parent each task's spans under the run); the relay with a JSON body (finding 21).
 3. Done (2026-12-09): j5's files, shell and script servers are the grants, through number-5's generator; the stand-ins are gone. The servers' commands inherit the run tag like any command server's.
-4. Done (findings 29 and 31): closure-audit and issue-team on real models, each against docker-agent on the same request. Next: issue-team with commit and publish allowed, which needs a run's branch target (`J5_RUN_*`) that only j5's launcher makes today.
+4. Done (findings 29 and 31): closure-audit and issue-team on real models, each against docker-agent on the same request; issue-team through review and local commits, with `--env` setting the run's branch target. Not run: `publish`, which pushes and opens a pull request.
