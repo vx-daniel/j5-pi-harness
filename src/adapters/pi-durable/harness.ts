@@ -433,10 +433,10 @@ class PiDurableRun {
   private delegationTool(lead: RunAgent): ToolRegistration {
     return defineTool({
       name: DELEGATION_TOOL,
-      description: `Hand a self-contained task to one of: ${lead.delegatesTo.join(', ')}. It starts fresh: it sees only the task, none of this conversation and no file you read, so the task must say everything, naming each file by its absolute path. Its final answer comes back as the result.`,
+      description: `Hand a self-contained task to one of: ${lead.delegatesTo.join(', ')}. It starts fresh: it sees only the task, none of this conversation and no file you read, so the task must say everything, naming each file by its path from the checkout's root (j5's git tools refuse an absolute path). Its final answer comes back as the result.`,
       parameters: obj({
         agent: str({ description: 'The agent to hand the task to' }),
-        task: str({ description: 'The task, complete: the agent sees nothing else. Name each file by its absolute path' }),
+        task: str({ description: "The task, complete: the agent sees nothing else. Name each file by its path from the checkout's root" }),
         expected_output: opt(str({ description: 'The report you expect back' }))
       }),
       // D6: a lead has one task open at a time, so its round runs its calls one by one.
