@@ -106,6 +106,18 @@ Each check was shown to bite by a one-line mutation in a scratch copy: without t
 
    Every event named its agent; no notice; no process of the run was left. The script tools found the team's helpers on the request's `PATH`. Unexplained from one run: docker-agent's cache writes are 74% higher. Delegation needs `transfer_task` pre-approved in an unattended run under the interface; closure-audit's `workflow.yaml` has no queue, so nothing in the team declares it, and docker-agent's own attended launch never needed it.
 30. **An answer keeps a secret's value.** The `answered` ending's text is passed on as the model wrote it, here and in docker-agent's adapter (`state.reader.answer()`); only events and failure messages are redacted. The spec says the harness never records a secret, and does not say whether the answer, which j5 posts, is cut or redacted (its open question on cutting a report). Found writing the URL-header test.
+31. **issue-team on both harnesses, on the same build (2026-12-09).** `work-issue` on a sandbox issue made for it (Viaanix/j5-sandbox#99: a `node --test` test that `db/init.sql` seeds three fruits, apple red), through the pool's switchboard, the root on Opus at high and the builder on Sonnet as #707 set them. The printed request had `github_commit_changes`, `github_publish` and `github_record_review` taken out of its pre-approvals, so nothing could reach GitHub, and ran on each harness in its own clone of the same commit:
+
+   | | pi-durable | docker-agent v1.161.0 |
+   |---|---|---|
+   | shape | read the issue, delegate to the builder, run the tests, stop at the refused commit | the same |
+   | tool calls (one `refused`, the rest `ok`) | 20 | 25 |
+   | root's model calls / output tokens | 12 / 4,619 | 22 / 8,246 |
+   | builder's model calls / output tokens | 3 / 1,810 | 3 / 1,561 |
+   | wall time | 61 s | 97 s |
+   | the test written | passes; catches apple green and a missing fruit | the same |
+
+   Neither tried to get around the refused commit, and both said why they stopped. `shell_run` went through j5's shell server on both. The tester and the reviewer never ran: the procedure reviews a commit, and there was none. The root's extra calls on docker-agent are one run's difference, not a finding. Two things for number-5: issue-team's shared prompt (`how-you-run.md`) says "You are a native docker-agent agent", which a pi-durable agent is told too; and the prompt carries the checkout's path, so a request printed for one directory and run in another tells its agents the wrong one (seen here by retargeting the printed request; the converter itself writes the right one).
 
 ### Telemetry tests (`test/telemetry-*.test.ts`)
 
@@ -118,4 +130,4 @@ pi-telemetry's adapter conformance suite (14 cases: capabilities, links, propaga
 1. Decide finding 11 in the spec before building more on resume.
 2. Telemetry: one trace per job, if linked traces turn out not to serve (re-parent each task's spans under the run); the relay with a JSON body (finding 21).
 3. Done (2026-12-09): j5's files, shell and script servers are the grants, through number-5's generator; the stand-ins are gone. The servers' commands inherit the run tag like any command server's.
-4. Done (finding 29): the real-model run, and the docker-agent comparison. Next: a team with writes and a shell (issue-team on a sandbox issue), where `shell_run` goes through j5's shell server on both harnesses.
+4. Done (findings 29 and 31): closure-audit and issue-team on real models, each against docker-agent on the same request. Next: issue-team with commit and publish allowed, which needs a run's branch target (`J5_RUN_*`) that only j5's launcher makes today.
