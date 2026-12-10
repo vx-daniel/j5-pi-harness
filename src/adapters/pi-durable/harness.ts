@@ -25,7 +25,6 @@ import {
   GenerationTask,
   Harness as DurableHarness,
   hook,
-  defineDoc,
   type DocumentReader,
   type SettledSubmissionRecord,
   ToolTask,
@@ -39,7 +38,7 @@ import { obj, opt, str } from '@earendil-works/pi-schema'
 import type { HarnessCapabilities } from '@viaanix/number-5/packages/harness/src/capabilities.ts'
 import type { RunEnding } from '@viaanix/number-5/packages/harness/src/ending.ts'
 import type { HarnessEvent } from '@viaanix/number-5/packages/harness/src/events.ts'
-import type { Harness, HarnessRun, PersonChannel } from '@viaanix/number-5/packages/harness/src/harness.ts'
+import type { Harness, HarnessRun, PersonAnswer, PersonChannel } from '@viaanix/number-5/packages/harness/src/harness.ts'
 import type { RunAgent, RunRequest } from '@viaanix/number-5/packages/harness/src/run-request.ts'
 import { redactCredentialShapes, redactSecretValues } from '@viaanix/number-5/packages/core/src/credential-shapes.ts'
 import { EVENT_MESSAGE_CHARACTERS, keepText, TODO_TOOL_NAMES } from '@viaanix/number-5/packages/core/src/job-events.ts'
@@ -69,18 +68,16 @@ const TODO_TITLE_CHARACTERS = 100
 const DELEGATION_TOOL = 'transfer_task'
 
 /**
- * The agent a conversation runs, stored with it, so a resumed run attributes a sub-agent's events
- * before its `transfer_task` call reruns.
+ * How many identical tool calls in a row end an agent whose request names no `loopLimit`:
+ * docker-agent's default, so both harnesses stop a loop at the same call (#719).
  */
-const AgentNameDoc = defineDoc<{ name: string }>({
-  kind: 'j5.agent',
-  version: 1,
-  scope: 'conversation',
-  history: 'latest',
-  fork: 'initial',
-  initial: () => ({ name: '' }),
-  checkpointWhen: () => false
-})
+const DEFAULT_LOOP_LIMIT = 5
+
+/**
+ * pi-durable's diagnostic codes for a call an abort cut off while it ran, or a restart abandoned:
+ * the interface's `stopped`, never `failed` (#719).
+ */
+const CUT_OFF_CODES = new Set(['aborted', 'interrupted', 'abandoned'])
 
 /** A model spend in the counters a `model-call` event reports. */
 interface Spend {
@@ -112,14 +109,14 @@ function ledgerSpend(ledger: Readonly<UsageState> | undefined): Spend {
 /** How a delegated task or the run ended, before it becomes an ending or a report. */
 type Settled =
   | { kind: 'answered'; text: string }
-  | { kind: 'limit' }
+  | { kind: 'limit'; limit: 'turns' | 'loop' }
   | { kind: 'failed'; failure: 'model' | 'harness'; message: string }
   | { kind: 'stopped' }
 
 /** What pi-durable's `unanswered` reasons mean in j5's words. */
 function settledFromUnanswered(reason: string, detail: unknown): Settled {
   if (reason === 'turn_limit') {
-    return { kind: 'limit' }
+    return { kind: 'limit', limit: 'turns' }
   }
   if (reason === 'aborted') {
     return { kind: 'stopped' }
@@ -173,6 +170,17 @@ class PiDurableRun {
   private readonly reported = new Map<ConversationId, Spend>()
   /** The run's one task list, each conversation's own. */
   private readonly taskList = createTaskList()
+  /** Each conversation's latest tool call and how many times in a row it was made (D7, `loopLimit`). */
+  private readonly repeats = new Map<ConversationId, { call: string; count: number }>()
+  /** Conversations ended by their loop limit: their abort is a `loop` limit, not a stop. */
+  private readonly looped = new Set<ConversationId>()
+  /**
+   * Calls past a conversation's loop limit, held in `beforeTool` until its abort ends them: they
+   * never run, so they are not reported.
+   */
+  private readonly heldPastLoop = new Set<string>()
+  /** Calls already counted against their loop limit. */
+  private readonly countedCalls = new Set<string>()
   /** Redacts credential shapes and the run's secret values from every text an event or ending keeps. */
   private readonly redact: (text: string) => string
 
@@ -190,31 +198,84 @@ class PiDurableRun {
     this.ending = this.run()
   }
 
-  /** The agent a conversation runs, from memory; the entry agent when unknown. */
-  agentName(conversationId: ConversationId): string {
-    return this.agentOf.get(conversationId)?.name ?? this.request.team.entryAgent
+  /**
+   * The agent a conversation runs: set when the conversation is made, before any of its work, since
+   * a run is never resumed (#719); the entry agent for one not made here.
+   * @param conversationId - The conversation.
+   * @returns the agent
+   */
+  private agentFor(conversationId: ConversationId): RunAgent {
+    return this.agentOf.get(conversationId) ?? this.agent(this.request.team.entryAgent)
   }
 
   /**
-   * The agent a conversation runs, read from its `j5.agent` document when this process has not seen
-   * it yet: after a resume, a sub-agent's work can run before its `transfer_task` call reruns.
+   * The context window an agent compacts against: the request's, else the adapter's default.
+   * @param agent - The agent.
+   * @returns the window in tokens
    */
-  private async resolveAgent(reader: DocumentReader, conversationId: ConversationId, context: Context): Promise<RunAgent> {
-    const known = this.agentOf.get(conversationId)
-    if (known !== undefined) {
-      return known
+  private contextWindowOf(agent: RunAgent): number {
+    return agent.model.contextWindow ?? this.options.contextWindowTokens
+  }
+
+  /**
+   * Counts a call about to run against its agent's loop limit (D7). The call past the limit, the
+   * limit-th identical one in a row having run, ends the agent instead: its conversation is aborted,
+   * which `settleOf` then reads as the `loop` limit. Counted when a call starts, not when it ends:
+   * pi-durable may ask the model for the next call before the last one's `afterTool`. A call is
+   * counted once, though a gate's wake runs `beforeTool` again.
+   * @param conversationId - The conversation the call runs in.
+   * @param call - The call's id, name and arguments.
+   * @returns whether the call is past the limit, and so is not run
+   */
+  private pastLoopLimit(conversationId: ConversationId, call: { id: string; name: string; arguments: unknown }): boolean {
+    if (this.looped.has(conversationId)) {
+      return true
     }
-    const name = (await reader.snapshot(AgentNameDoc, conversationId, context))?.name
-    const agent = this.agent(name === undefined || name === '' ? this.request.team.entryAgent : name)
-    this.agentOf.set(conversationId, agent)
-    return agent
+    if (this.countedCalls.has(call.id)) {
+      return false
+    }
+    const key = `${call.name}\u0000${JSON.stringify(call.arguments)}`
+    const last = this.repeats.get(conversationId)
+    const count = last?.call === key ? last.count + 1 : 1
+    if (count <= (this.agentFor(conversationId).loopLimit ?? DEFAULT_LOOP_LIMIT)) {
+      this.countedCalls.add(call.id)
+      this.repeats.set(conversationId, { call: key, count })
+      return false
+    }
+    this.looped.add(conversationId)
+    // Not awaited: the abort waits for this call's own task, which is still in its gate.
+    void this.durable
+      ?.conversation(conversationId, BACKGROUND_CONTEXT)
+      .then((conversation) => conversation?.abort(BACKGROUND_CONTEXT))
+    return true
+  }
+
+  /**
+   * A settled submission of a conversation in j5's words, its loop limit included.
+   * @param conversationId - The conversation.
+   * @param settled - Its settled submission.
+   * @param context - The context.
+   * @returns how it ended
+   */
+  private async settleOf(conversationId: ConversationId, settled: SettledSubmissionRecord, context: Context): Promise<Settled> {
+    return this.looped.has(conversationId) ? { kind: 'limit', limit: 'loop' } : await this.settle(settled, context)
+  }
+
+  /**
+   * Sets how many more turns a conversation takes before it asks again (A4): a `continue` starts
+   * pi-durable's count over, so `maxTurns` is the grant.
+   * @param conversationId - The conversation.
+   * @param turns - The turns granted.
+   * @param context - The context.
+   */
+  private async grantTurns(conversationId: ConversationId, turns: number, context: Context): Promise<void> {
+    await this.durable!.commit((tx) => configure(tx, conversationId, { maxTurns: turns }), context)
   }
 
   /**
    * Reports as one `model-call` of the conversation's agent whatever its ledger holds beyond what
    * this process reported: the compaction summary calls since the last check, which reach no
-   * response hook. The first check of a conversation in this process only sets the baseline, so a
-   * summary call cut off by a host's death before a resume goes unreported.
+   * response hook. The first check of a conversation only sets the baseline.
    */
   private async reportUnseenSpend(reader: DocumentReader, conversationId: ConversationId, context: Context): Promise<void> {
     const ledger = ledgerSpend(await reader.snapshot(UsageDoc, conversationId, context))
@@ -232,7 +293,7 @@ class PiDurableRun {
     if (unseen.input + unseen.output + unseen.cachedInput + unseen.cacheWrite <= 0) {
       return
     }
-    const agent = await this.resolveAgent(reader, conversationId, context)
+    const agent = this.agentFor(conversationId)
     this.push({ event: 'model-call', at: now(), agent: agent.name, model: agent.model.id, usage: unseen, cost: ledger.cost - reported.cost })
   }
 
@@ -278,7 +339,7 @@ class PiDurableRun {
         hook(GenerationTask, {
           // Each model request's phase span names its agent; pi-ai's request span is its child.
           beforeRequest: async (request, api, context) => {
-            const agent = await this.resolveAgent(api, api.conversationId, context)
+            const agent = this.agentFor(api.conversationId)
             // A compaction since the last request (a threshold one runs just before this) spent a call.
             await this.reportUnseenSpend(api, api.conversationId, context)
             context.telemetry.setAttributes({ [AGENT_ATTRIBUTE]: agent.name })
@@ -294,14 +355,14 @@ class PiDurableRun {
             }
             // pi-ai's openai-completions API builds the body as a chat-completions parameter object.
             const payload = request.payload as Record<string, unknown>
-            const agent = await this.resolveAgent(api, api.conversationId, context)
+            const agent = this.agentFor(api.conversationId)
             const { max_tokens: _maxTokens, max_completion_tokens: _maxCompletionTokens, ...rest } = payload
             const field = 'max_tokens' in payload ? 'max_tokens' : 'max_completion_tokens'
             const cap = agent.model.outputTokens
             return { payload: cap === null ? rest : { ...rest, [field]: cap } }
           },
           afterResponse: async (message, api, context) => {
-            const agent = await this.resolveAgent(api, api.conversationId, context)
+            const agent = this.agentFor(api.conversationId)
             recordChatOutput(context.telemetry, message)
             const reported = this.reported.get(api.conversationId)
             if (reported !== undefined) {
@@ -344,7 +405,7 @@ class PiDurableRun {
         // with what the agent's context held at its last model call.
         hook(CompactionTask, {
           beforeCompact: async (compaction, api, context) => {
-            const agent = await this.resolveAgent(api, api.conversationId, context)
+            const agent = this.agentFor(api.conversationId)
             const usage = this.lastUsage.get(api.conversationId) ?? { input: 0, output: 0 }
             this.push({
               event: 'compacted',
@@ -352,7 +413,7 @@ class PiDurableRun {
               agent: agent.name,
               inputTokens: usage.input,
               outputTokens: usage.output,
-              contextLimit: this.options.contextWindowTokens,
+              contextLimit: this.contextWindowOf(agent),
               reason: compaction.reason
             })
             return undefined
@@ -360,7 +421,11 @@ class PiDurableRun {
         }),
         hook(ToolTask, {
           beforeTool: async (call, api, context) => {
-            const agent = (await this.resolveAgent(api, api.conversationId, context)).name
+            if (this.pastLoopLimit(api.conversationId, call)) {
+              this.heldPastLoop.add(call.id)
+              return { sleep: { signals: [Approval.key(call.id)] } }
+            }
+            const agent = this.agentFor(api.conversationId).name
             context.telemetry.setAttributes({ [AGENT_ATTRIBUTE]: agent })
             if ((this.request.preApproved[agent] ?? []).includes(call.name)) {
               return undefined
@@ -395,6 +460,9 @@ class PiDurableRun {
             }
           },
           afterTool: async (call, result, api, context) => {
+            if (this.heldPastLoop.has(call.id)) {
+              return undefined
+            }
             // A task cut off by an abort never returned from transfer_task: close its bracket here, after the
             // sub-agent's own abort reports, since abort runs bottom-up (D9, D10).
             const open = this.openTasks.get(call.id)
@@ -407,13 +475,14 @@ class PiDurableRun {
               call.arguments,
               (result.output ?? []).flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('')
             )
-            const refused = result.diagnostics?.some((diagnostic) => diagnostic.code === 'blocked')
+            const codes = new Set((result.diagnostics ?? []).flatMap((diagnostic) => (diagnostic.code === undefined ? [] : [diagnostic.code])))
+            const cutOff = [...codes].some((code) => CUT_OFF_CODES.has(code))
             this.push({
               event: 'tool-call',
               at: now(),
-              agent: (await this.resolveAgent(api, api.conversationId, context)).name,
+              agent: this.agentFor(api.conversationId).name,
               tool: call.name,
-              outcome: refused === true ? 'refused' : result.isError === true ? 'failed' : 'ok',
+              outcome: codes.has('blocked') ? 'refused' : cutOff ? 'stopped' : result.isError === true ? 'failed' : 'ok',
               todos:
                 TODO_TOOL_NAMES.includes(call.name) && result.isError !== true
                   ? this.taskList.listOf(api.conversationId).slice(0, MAXIMUM_EVENT_TODOS).map((todo) => ({
@@ -429,21 +498,23 @@ class PiDurableRun {
     })
   }
 
-  /** The delegation tool of an agent that may delegate (delegation semantics D2 to D9). */
+  /**
+   * The delegation tool of an agent that may delegate (delegation semantics D2 to D9). It names
+   * each sub-agent with its description (D1) and says what the tool does; how to delegate is the
+   * team's to say, in its instructions (#711, #719).
+   */
   private delegationTool(lead: RunAgent): ToolRegistration {
+    const subAgents = lead.delegatesTo.map((name) => `- ${name}: ${this.agent(name).description}`).join('\n')
     return defineTool({
       name: DELEGATION_TOOL,
-      description: `Hand a self-contained task to one of: ${lead.delegatesTo.join(', ')}. It starts fresh: it sees only the task, none of this conversation and no file you read, so the task must say everything, naming each file by its path from the checkout's root (j5's git tools refuse an absolute path). Its final answer comes back as the result.`,
+      description: `Hand a task to one of these agents. It starts fresh and sees only the task; its final answer comes back as the result.\n${subAgents}`,
       parameters: obj({
         agent: str({ description: 'The agent to hand the task to' }),
-        task: str({ description: "The task, complete: the agent sees nothing else. Name each file by its path from the checkout's root" }),
+        task: str({ description: 'The task' }),
         expected_output: opt(str({ description: 'The report you expect back' }))
       }),
       // D6: a lead has one task open at a time, so its round runs its calls one by one.
       executionMode: 'sequential',
-      // Safe to rerun after a crash: a rerun finds the child this call created, and its submission by
-      // request id, so the task neither starts twice nor starts over.
-      replay: 'safe',
       execute: async (args, api, context) => {
         if (!lead.delegatesTo.includes(args.agent)) {
           return {
@@ -453,13 +524,8 @@ class PiDurableRun {
         }
         const sub = this.agent(args.agent)
         const childId = await api.commit(async (tx) => {
-          const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0]
-          if (existing !== undefined) {
-            return existing.id
-          }
           const created = await tx.createConversation({ ownership: { kind: 'task', taskId: api.taskId } })
           await configure(tx, created.id, this.agentChange(sub))
-          ;(await tx.doc(AgentNameDoc, created.id)).name = sub.name
           return created.id
         }, context)
         this.agentOf.set(childId, sub)
@@ -478,11 +544,16 @@ class PiDurableRun {
           async (span) => {
             const within = withTelemetry(span, context)
             let settled = await (await child.submit({ type: 'input', content, requestId }, within)).wait(within)
-            let ended = await this.settle(settled, within)
-            // A4: attended, a sub-agent at its limit asks the person; more turns continue the same task.
-            while (ended.kind === 'limit' && (await this.askTurns(sub.name))) {
+            let ended = await this.settleOf(childId, settled, within)
+            // A4: attended, a sub-agent at its turn limit asks the person; more turns continue the same task.
+            while (ended.kind === 'limit' && ended.limit === 'turns') {
+              const granted = await this.askTurns(sub.name)
+              if (granted === null) {
+                break
+              }
+              await this.grantTurns(childId, granted, within)
               settled = await (await child.submit({ type: 'continue' }, within)).wait(within)
-              ended = await this.settle(settled, within)
+              ended = await this.settleOf(childId, settled, within)
             }
             return ended
           }
@@ -490,7 +561,7 @@ class PiDurableRun {
         this.openTasks.delete(api.callId)
         await this.reportUnseenSpend(this.durable!, childId, context)
         if (outcome.kind === 'limit') {
-          this.push({ event: 'limit-reached', at: now(), agent: sub.name, limit: 'turns' })
+          this.push({ event: 'limit-reached', at: now(), agent: sub.name, limit: outcome.limit })
         }
         this.push({
           event: 'delegation-ended',
@@ -500,7 +571,7 @@ class PiDurableRun {
             outcome.kind === 'failed'
               ? { kind: 'failed', failure: outcome.failure }
               : outcome.kind === 'limit'
-                ? { kind: 'limit', limit: 'turns' }
+                ? { kind: 'limit', limit: outcome.limit }
                 : { kind: outcome.kind }
         })
         return { output: [{ type: 'text', text: report(sub.name, outcome) }] }
@@ -529,10 +600,6 @@ class PiDurableRun {
     try {
       this.record = await openRecord(request.runId, request.recordDirectory)
       this.telemetry = request.telemetry === null ? undefined : telemetryForRequest(request.telemetry, request.runId, this.options.captureContent)
-      if (this.record.resumed) {
-        // The host that ran this store before was killed: what it started may still run (Enso #863).
-        sweepTagged(request.runId)
-      }
       this.servers = await openServers(request.team.agents, request)
       const registry = createRegistry()
       const events = this.eventsExtension()
@@ -570,12 +637,7 @@ class PiDurableRun {
         },
         context
       )
-      const root = await this.durable.root(context, {
-        agent: this.agentChange(entry),
-        init: async (tx, id) => {
-          ;(await tx.doc(AgentNameDoc, id)).name = entry.name
-        }
-      })
+      const root = await this.durable.root(context, { agent: this.agentChange(entry) })
       this.rootId = root.id
       this.agentOf.set(root.id, entry)
       if (this.stopReason !== undefined) {
@@ -618,7 +680,6 @@ class PiDurableRun {
     }
     for (;;) {
       this.busy = true
-      // A resumed run submits its turn again under the same request id and gets the stored one back.
       const settled = await (await root.submit(draft, context)).wait(context)
       this.busy = false
       if (this.stopReason !== undefined) {
@@ -626,15 +687,17 @@ class PiDurableRun {
       }
       const interrupted = this.interrupting
       this.interrupting = false
-      const outcome: Settled = interrupted ? { kind: 'stopped' } : await this.settle(settled, context)
+      const outcome: Settled = interrupted ? { kind: 'stopped' } : await this.settleOf(root.id, settled, context)
       await this.reportUnseenSpend(this.durable!, root.id, context)
       if (outcome.kind === 'limit') {
-        if (await this.askTurns(entry.name)) {
+        const granted = outcome.limit === 'turns' ? await this.askTurns(entry.name) : null
+        if (granted !== null) {
+          await this.grantTurns(root.id, granted, context)
           draft = { type: 'continue' }
           continue
         }
-        this.push({ event: 'limit-reached', at: now(), agent: entry.name, limit: 'turns' })
-        return { kind: 'limit', agent: entry.name, limit: 'turns' }
+        this.push({ event: 'limit-reached', at: now(), agent: entry.name, limit: outcome.limit })
+        return { kind: 'limit', agent: entry.name, limit: outcome.limit }
       }
       if (outcome.kind === 'failed') {
         return { kind: 'failed', failure: outcome.failure, message: this.keep(outcome.message) }
@@ -648,7 +711,7 @@ class PiDurableRun {
       this.push({ event: 'turn-ended', at: now(), agent: entry.name, reason: interrupted ? 'interrupted' : 'answered' })
       const answer = outcome.kind === 'answered' ? outcome.text : undefined
       if (!attended) {
-        return { kind: 'answered', answer: answer ?? '' }
+        return { kind: 'answered', answer: this.redact(answer ?? '') }
       }
       const action = await this.person.next()
       if (action.kind === 'say') {
@@ -659,23 +722,23 @@ class PiDurableRun {
       if (action.kind === 'stop' || answer === undefined) {
         return { kind: 'stopped', reason: this.stopReason ?? 'the person ended the run after an interrupted turn' }
       }
-      return { kind: 'answered', answer }
+      return { kind: 'answered', answer: this.redact(answer) }
     }
   }
 
   /**
-   * A4: asks the person for more turns for an agent at its limit. Unattended, or once stopping, the
-   * answer is no at once.
+   * A4: asks the person for more turns for an agent at its turn limit. Unattended, or once stopping,
+   * the answer is no at once.
    * @param agent - The agent at its limit.
-   * @returns whether the person gave more turns
+   * @returns the turns the person granted, or null for none
    */
-  private askTurns(agent: string): Promise<boolean> {
+  private askTurns(agent: string): Promise<number | null> {
     if (this.request.mode !== 'attended' || this.stopReason !== undefined) {
-      return Promise.resolve(false)
+      return Promise.resolve(null)
     }
     this.questionCount += 1
     const call = `turns-${this.questionCount}`
-    const { promise, resolve } = Promise.withResolvers<boolean>()
+    const { promise, resolve } = Promise.withResolvers<number | null>()
     this.person.questions.set(call, { about: 'turns', agent, answer: resolve })
     this.push({ event: 'approval-asked', at: now(), agent, call, question: { about: 'turns' } })
     return promise
@@ -687,17 +750,20 @@ class PiDurableRun {
       say: async (text) => {
         this.person.enqueue({ kind: 'say', text })
       },
-      approve: async (call, approved, reason) => {
+      approve: async (call: string, answer: PersonAnswer) => {
         const question = this.person.questions.get(call)
         if (question === undefined) {
           return
         }
         this.person.questions.delete(call)
-        this.push({ event: 'approval-answered', at: now(), agent: question.agent, call, approved })
+        // More turns: exactly what the person asked for, at least one, since pi-durable counts any.
+        const granted = question.about === 'turns' && answer.approved ? Math.max(1, answer.turns ?? 1) : null
+        this.push({ event: 'approval-answered', at: now(), agent: question.agent, call, approved: answer.approved, turns: granted })
         if (question.about === 'turns') {
-          question.answer(approved)
+          question.answer(granted)
           return
         }
+        const { approved, reason } = answer
         const value = reason === undefined ? { allow: approved } : { allow: approved, reason }
         await this.durable?.signal(question.taskId, Approval, call, value, BACKGROUND_CONTEXT)
       },
@@ -749,7 +815,9 @@ function report(agent: string, outcome: Settled): string {
     case 'answered':
       return outcome.text
     case 'limit':
-      return `${agent}'s task ended at its turn limit before it answered.`
+      return outcome.limit === 'turns'
+        ? `${agent}'s task ended at its turn limit before it answered.`
+        : `${agent}'s task ended at its loop limit: the same tool call repeated too many times in a row, before it answered.`
     case 'failed':
       return `${agent}'s task failed (${outcome.failure}): ${outcome.message}`
     case 'stopped':
@@ -772,8 +840,8 @@ const CAPABILITIES: HarnessCapabilities = {
 /** How the adapter is set up, beyond the request. */
 export interface PiDurableHarnessOptions {
   /**
-   * The context window each model is given, from which pi-durable decides when to compact. The run
-   * request carries none, so it is the adapter's; small values force a compaction in a test.
+   * The context window of a model whose agents' request names none (`model.contextWindow`), from
+   * which pi-durable decides when to compact.
    */
   contextWindowTokens: number
   /** pi-durable's compaction settings; its defaults when absent. */

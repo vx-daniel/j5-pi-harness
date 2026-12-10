@@ -2,8 +2,10 @@
  * Where a run keeps its pi-durable store. Without a record directory, in memory. With one, a
  * SQLite file there, held by one process at a time: pi-durable has no cross-process locking, and a
  * second opener of a store runs its live work twice (Enso #863). A lock file names the holder's
- * process; a lock whose holder is gone is taken over, which is how a run resumes after its host
- * was killed.
+ * process; a lock whose holder is gone is taken over.
+ *
+ * A run is never resumed (#719): a record that already holds a store is refused, after the
+ * processes its earlier host left are ended. Every attempt is a new run with its own id.
  */
 
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -13,20 +15,20 @@ import type { Storage } from '@earendil-works/pi-durable'
 import { MemoryStorage } from '@earendil-works/pi-durable'
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
 
+import { sweepTagged } from './process-tag.ts'
+
 /** The store's file in the record directory. */
 const STORE_FILE = 'pi-durable.sqlite'
 
 /** The lock file: the holding process's id. */
 const LOCK_FILE = 'lock'
 
-/** The run the store belongs to, so a record is never resumed by another run. */
+/** The run the store belongs to, for whoever reads the record. */
 const RUN_FILE = 'run-id'
 
 /** A run's opened store. */
 export interface RunRecord {
   storage: Storage
-  /** Whether the store held this run before: the run resumes. */
-  resumed: boolean
   /** Gives the lock back; call after the harness closed the store. */
   release(): void
 }
@@ -77,24 +79,27 @@ function takeLock(directory: string): void {
  */
 export async function openRecord(runId: string, recordDirectory: string | null): Promise<RunRecord> {
   if (recordDirectory === null) {
-    return { storage: new MemoryStorage(), resumed: false, release: () => undefined }
+    return { storage: new MemoryStorage(), release: () => undefined }
   }
   mkdirSync(recordDirectory, { recursive: true })
   takeLock(recordDirectory)
   const release = (): void => rmSync(join(recordDirectory, LOCK_FILE), { force: true })
   try {
     const runFile = join(recordDirectory, RUN_FILE)
-    const resumed = existsSync(join(recordDirectory, STORE_FILE))
-    if (resumed) {
+    if (existsSync(join(recordDirectory, STORE_FILE))) {
       const owner = existsSync(runFile) ? readFileSync(runFile, 'utf8') : ''
-      if (owner !== runId) {
-        throw new Error(`the record belongs to run '${owner}', not '${runId}'`)
+      // The lock was free, so the earlier host is gone: what it started may still run (Enso #863).
+      // Its run's processes carry its id.
+      if (owner !== '') {
+        sweepTagged(owner)
       }
-    } else {
-      writeFileSync(runFile, runId)
+      throw new Error(
+        `the record directory already holds run '${owner}': a run is never resumed (#719); start a new run with its own record directory`
+      )
     }
+    writeFileSync(runFile, runId)
     const storage = await openNodeSqliteStorage(join(recordDirectory, STORE_FILE))
-    return { storage, resumed, release }
+    return { storage, release }
   } catch (error) {
     release()
     throw error

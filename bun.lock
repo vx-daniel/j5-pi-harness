@@ -18,7 +18,7 @@
         "@opentelemetry/resources": "3.1.2",
         "@opentelemetry/sdk-metrics": "3.1.2",
         "@opentelemetry/sdk-trace": "3.1.2",
-        "@viaanix/number-5": "git+ssh://git@github.com/Viaanix/number-5.git#68fc5c6",
+        "@viaanix/number-5": "git+ssh://git@github.com/Viaanix/number-5.git#c4bc7991",
       },
       "devDependencies": {
         "@types/bun": "^1.4.5",
@@ -195,7 +195,7 @@
 
     "@typescript/typescript-win32-x64": ["@typescript/typescript-win32-x64@7.0.2", "", { "os": "win32", "cpu": "x64" }, "sha512-0BQ3HkAHHlKLSp1qRvf3SUhGpGsDuhB/jgFw75guyqbxJqEaS0Cw/VFO8i2nHglJUzQCRtMMR/IBAKE3ETMC4g=="],
 
-    "@viaanix/number-5": ["@viaanix/number-5@git+ssh://git@github.com/Viaanix/number-5.git#68fc5c685f0f243a4daa949aa1a3ae5d3634aa08", { "dependencies": { "@clack/prompts": "^1.8.1", "@modelcontextprotocol/sdk": "^1.32.2", "yaml": "^2.9.1", "zod": "^4.6.7" }, "hasInstallScript": true, "bin": { "j5": "packages/launcher/src/cli.ts" } }, "68fc5c685f0f243a4daa949aa1a3ae5d3634aa08"],
+    "@viaanix/number-5": ["@viaanix/number-5@git+ssh://git@github.com/Viaanix/number-5.git#c4bc7991ad18a74efdf2c62ce5b96aab63d808ca", { "dependencies": { "@clack/prompts": "^1.8.1", "@modelcontextprotocol/sdk": "^1.32.2", "yaml": "^2.9.1", "zod": "^4.6.7" }, "hasInstallScript": true, "bin": { "j5": "packages/launcher/src/cli.ts" } }, "c4bc7991ad18a74efdf2c62ce5b96aab63d808ca"],
 
     "accepts": ["accepts@2.0.0", "", { "dependencies": { "mime-types": "^3.0.0", "negotiator": "^1.0.0" } }, "sha512-5cvg6CtKwfgdmVqY1WIiXKc3Q1bkRqGLi+2W/6ao+6Y7gu/RCwRuAhGEzh5B4KlszSuTLgZYuqFqo5bImjNKng=="],
 
