@@ -51,7 +51,7 @@ export function createTaskList(): TaskList {
   const tools = [
     defineTool({
       name: 'create_todo',
-      description: 'Add one item to your todo list',
+      description: 'Add one item to your todo list. Before complex work, list each major step (create_todos adds several at once)',
       parameters: obj({ description: str() }),
       execute: async (args, api) => {
         add(api.conversationId, args.description)
@@ -60,7 +60,7 @@ export function createTaskList(): TaskList {
     }),
     defineTool({
       name: 'create_todos',
-      description: 'Add several items to your todo list',
+      description: 'Add several items to your todo list: each major step of complex work, before you start it',
       parameters: obj({ descriptions: arr(str()) }),
       execute: async (args, api) => {
         for (const description of args.descriptions) {
@@ -71,7 +71,8 @@ export function createTaskList(): TaskList {
     }),
     defineTool({
       name: 'update_todos',
-      description: 'Change the status of items on your todo list',
+      description:
+        'Change the status of items on your todo list: in-progress as you start one, completed as soon as it is done. Batch several updates in one call; leave none pending or in-progress when you finish',
       parameters: obj({
         updates: arr(obj({ id: str(), status: oneOf(['pending', 'in-progress', 'completed']) }))
       }),
