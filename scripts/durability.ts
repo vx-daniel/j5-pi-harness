@@ -1,15 +1,14 @@
 /**
  * Durability cases for the pi-durable adapter, model-free: each run keeps a SQLite record, its host
  * runs in its own process (`scripts/host.ts`) and is killed with SIGKILL in the middle of a tool
- * call, then a second host resumes the same record. The scripted model and the probe's state
- * outlive both hosts, so the checks read what each agent's model was sent across the kill, and
- * whether a call ran twice.
+ * call, then a second host is started on the same record. A run is never resumed (number-5 #719):
+ * the second host refuses the record and asks the model nothing. The scripted model and the
+ * probe's state outlive both hosts, so the checks read what the model was sent and what still runs.
  *
  * Cases:
- * - kill-mid-call: the interrupted call is not run again; the model is not asked again for what it
- *   already answered; nothing the dead host started lives 3 s past the kill (#6), nor past the
- *   resumed run.
- * - kill-mid-delegation: the same inside a sub-agent's task; the task neither starts twice nor over.
+ * - kill-mid-call: nothing the dead host started lives 3 s past the kill (#6); a second host on the
+ *   record refuses it, asks the model nothing, and leaves nothing running.
+ * - kill-mid-delegation: the same inside a sub-agent's task.
  * - second-opener: a second host on a record a live host holds refuses; the first runs on.
  *
  * Usage: bun scripts/durability.ts [case-id-substring ...]
@@ -185,11 +184,12 @@ function aliveProcesses(setup: Setup): number[] {
 
 /**
  * Kills the first host in the middle of the probe's wait, waits for its processes to end on their
- * own (#6: a host that is never resumed must not leave them), then resumes on a second host.
+ * own (#6: a killed host is never resumed, so it must not leave them), then starts a second host
+ * on the same record.
  * @param setup - The case.
  * @returns what the second host did, and the processes still alive when the wait ran out
  */
-async function killThenResume(setup: Setup): Promise<{ resumed: HostResult; survivors: number[] }> {
+async function killThenRestart(setup: Setup): Promise<{ second: HostResult; survivors: number[] }> {
   const first = startHost(setup)
   await waitForFile(setup.waitingFile)
   if (aliveProcesses(setup).length === 0) {
@@ -204,25 +204,28 @@ async function killThenResume(setup: Setup): Promise<{ resumed: HostResult; surv
     survivors = aliveProcesses(setup)
   }
   rmSync(setup.waitingFile)
-  const resumed = await finish(startHost(setup))
-  return { resumed, survivors }
+  const second = await finish(startHost(setup))
+  return { second, survivors }
 }
 
 /**
- * Problems every resumed case shares: its ending, the interrupted wait not run again, and no
- * process of the run left.
+ * Problems every killed case shares: the second host refused the record rather than resume it,
+ * asked the model nothing, ran no tool, and left no process of the run.
  * @param setup - The case.
- * @param resumed - The second host.
- * @param answer - The answer wanted.
+ * @param second - The second host.
+ * @param asked - How many requests the model had from the first host.
  * @returns the problems
  */
-function resumedProblems(setup: Setup, resumed: HostResult, answer: string): string[] {
+function restartProblems(setup: Setup, second: HostResult, asked: number): string[] {
   const problems: string[] = []
-  if (resumed.ending?.kind !== 'answered' || !resumed.ending.answer.includes(answer)) {
-    problems.push(`the resumed run should answer ${answer}, but ended ${JSON.stringify(resumed.ending)}\n${resumed.output}`)
+  if (second.ending?.kind !== 'failed' || !second.ending.message.includes('never resumed')) {
+    problems.push(`the second host should refuse the record, but ended ${JSON.stringify(second.ending)}\n${second.output}`)
+  }
+  if (setup.requests.length !== asked) {
+    problems.push(`the model was asked ${setup.requests.length} times, not ${asked}: the second host ran the run`)
   }
   if (existsSync(setup.waitingFile)) {
-    problems.push('the interrupted wait ran again on the resumed host')
+    problems.push('the second host ran the wait')
   }
   const left = [...probeProcesses(setup).filter(isRunning), ...taggedProcesses(setup.request.runId)]
   if (left.length > 0) {
@@ -244,22 +247,14 @@ const CASES: DurabilityCase[] = [
       const setup = setUp('kill-mid-call', {
         agents: [{ ...LEAD, probeTools: ['wait'] }],
         message: 'Wait.',
-        answers: { [LEAD.name]: [LONG_WAIT, { text: 'J5-RESUMED' }] },
+        answers: { [LEAD.name]: [LONG_WAIT, { text: 'J5-NEVER' }] },
         contentMarkers: [],
         preApproved: { [LEAD.name]: ['probe_wait'] }
       })
       try {
-        const { resumed, survivors } = await killThenResume(setup)
-        const problems = resumedProblems(setup, resumed, 'J5-RESUMED')
-        const lead = requestsOf(setup, LEAD.name)
-        // One request before the kill, one after with the interrupted call's result: a run started
-        // over would ask a third time.
-        if (lead.length !== 2) {
-          problems.push(`the lead's model was asked ${lead.length} times, not 2`)
-        }
-        if (!(lead[1] ?? '').includes('interrupted')) {
-          problems.push("the lead's second request does not say the call was interrupted")
-        }
+        const { second, survivors } = await killThenRestart(setup)
+        // The lead's one request before the kill.
+        const problems = restartProblems(setup, second, 1)
         if (survivors.length > 0) {
           problems.push(`processes of the killed host were alive ${ORPHAN_LIMIT_MILLISECONDS} ms after the kill: ${survivors.join(', ')}`)
         }
@@ -288,23 +283,9 @@ const CASES: DurabilityCase[] = [
         preApproved: { [LEAD.name]: ['transfer_task'], [HELPER.name]: ['probe_wait'] }
       })
       try {
-        const { resumed, survivors } = await killThenResume(setup)
-        const problems = resumedProblems(setup, resumed, 'J5-LEAD-DONE')
-        const helper = requestsOf(setup, HELPER.name)
-        const lead = requestsOf(setup, LEAD.name)
-        if (helper.length !== 2) {
-          problems.push(`the helper's model was asked ${helper.length} times, not 2: its task started over or twice`)
-        }
-        if (lead.length !== 2) {
-          problems.push(`the lead's model was asked ${lead.length} times, not 2`)
-        }
-        if (!(lead[1] ?? '').includes('J5-HELPER-DONE')) {
-          problems.push("the lead's report is not the helper's answer")
-        }
-        const attributed = resumed.events.filter((event) => event.event === 'model-call').map((event) => event.agent)
-        if (attributed.join() !== 'helper,lead') {
-          problems.push(`the resumed host's model calls were attributed to ${attributed.join(', ')}, not helper, lead`)
-        }
+        const { second, survivors } = await killThenRestart(setup)
+        // The lead's request that delegated, and the helper's that waited.
+        const problems = restartProblems(setup, second, 2)
         if (survivors.length > 0) {
           problems.push(`processes of the killed host were alive ${ORPHAN_LIMIT_MILLISECONDS} ms after the kill: ${survivors.join(', ')}`)
         }

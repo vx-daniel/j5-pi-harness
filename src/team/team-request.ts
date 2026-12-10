@@ -199,15 +199,20 @@ function agentOf(agentName: string, generated: GeneratedTeam, options: TeamReque
   const effort = provider.provider_opts?.extra_body.reasoning_effort
   return {
     name: agentName,
+    description: agent.description,
     model: {
       id: model.model,
       effort: effort === undefined ? null : effortLevelSchema.parse(effort),
-      outputTokens: provider.max_tokens ?? null
+      outputTokens: provider.max_tokens ?? null,
+      // A launch's generated file names no window: the harness's own knowledge of the model.
+      contextWindow: null
     },
     instructions: agentInstructions(agent, options.workingDirectory, options.now ?? new Date()),
     tools: agent.toolsets.map((toolset) => grantOf(agentName, toolset)),
     delegatesTo: agent.sub_agents ?? [],
-    turnLimit: agent.max_iterations === 0 ? null : agent.max_iterations
+    turnLimit: agent.max_iterations === 0 ? null : agent.max_iterations,
+    // A launch's generated file names none: the harness's own default.
+    loopLimit: null
   }
 }
 

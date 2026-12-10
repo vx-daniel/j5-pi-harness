@@ -13,7 +13,7 @@ import type { RunRequest } from '@viaanix/number-5/packages/harness/src/run-requ
 /** The provider id every agent's model reference names. */
 export const PROVIDER_ID = 'j5'
 
-/** The context window an agent's model is given, for compaction: the request does not carry one. */
+/** The context window of a model whose agents' request names none. */
 export const DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000
 
 /**
@@ -22,7 +22,7 @@ export const DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000
  * message keeps the `system` role, and an effort is sent as `reasoning_effort`, as docker-agent's
  * adapter sends it (workaround `da-claude-needs-explicit-reasoning` in number-5).
  * @param request - The run request.
- * @param contextWindowTokens - Each model's context window.
+ * @param contextWindowTokens - The window of a model whose agents name none.
  * @returns the collection
  */
 export function modelsForRun(request: RunRequest, contextWindowTokens: number): MutableModels {
@@ -41,7 +41,10 @@ export function modelsForRun(request: RunRequest, contextWindowTokens: number): 
       // Without it pi-ai drops the agent's thinking level, and with it the effort.
       reasoning: agents.some((agent) => agent.model.effort !== null),
       compat: { supportsDeveloperRole: false, supportsReasoningEffort: true, thinkingFormat: 'openai' },
-      contextWindow: contextWindowTokens,
+      // One entry per model id: agents on it that name different windows compact at the smallest.
+      contextWindow: Math.min(
+        ...agents.map((agent) => agent.model.contextWindow ?? contextWindowTokens)
+      ),
       // Not the cap on the wire: the harness sets each agent's own per request (#11). pi-ai reads
       // this as the model's output ceiling, so no agent's cap may be above it.
       maxTokens: Math.max(16_384, ...agents.flatMap((agent) => (agent.model.outputTokens === null ? [] : [agent.model.outputTokens])))

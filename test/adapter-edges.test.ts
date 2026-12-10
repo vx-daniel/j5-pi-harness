@@ -50,7 +50,7 @@ describe("an agent's model settings", () => {
             ...request.team,
             agents: request.team.agents.map((agent) => ({
               ...agent,
-              model: { id: 'shared-model', effort: agent.name === 'helper' ? 'low' : null, outputTokens: null }
+              model: { id: 'shared-model', effort: agent.name === 'helper' ? 'low' : null, outputTokens: null, contextWindow: null }
             }))
           }
         })
@@ -90,7 +90,7 @@ describe("an agent's model settings", () => {
             ...request.team,
             agents: request.team.agents.map((agent) => ({
               ...agent,
-              model: { id: 'shared-model', effort: null, outputTokens: caps[agent.name] ?? null }
+              model: { id: 'shared-model', effort: null, outputTokens: caps[agent.name] ?? null, contextWindow: null }
             }))
           }
         })
@@ -110,6 +110,35 @@ describe("an agent's model settings", () => {
 })
 
 describe('compaction', () => {
+  // Catches the request's window ignored for the adapter's own default (number-5 #719): the model
+  // entry would not compact, or the event would report the default as the limit.
+  test("the request's context window is the one an agent compacts against", async () => {
+    const ran = await runOnAdapter(
+      {
+        agents: [{ ...LEAD, taskList: true }],
+        message: 'Work.',
+        answers: { [LEAD.name]: [{ tool: 'create_todo', arguments: { description: 'one' } }, { text: 'done' }] },
+        contentMarkers: [],
+        preApproved: { [LEAD.name]: ['create_todo'] }
+      },
+      {
+        request: (request) => ({
+          ...request,
+          team: {
+            ...request.team,
+            agents: request.team.agents.map((agent) => ({ ...agent, model: { ...agent.model, contextWindow: 110 } }))
+          }
+        }),
+        adapter: { compaction: { enabled: true, reserveTokens: 100, keepRecentTokens: 1, backgroundTokens: 0 } }
+      }
+    )
+
+    expect(ran.ending).toEqual({ kind: 'answered', answer: 'done' })
+    expect(ran.events.filter((event) => event.event === 'compacted')).toEqual([
+      expect.objectContaining({ agent: LEAD.name, reason: 'threshold', contextLimit: 110 })
+    ])
+  })
+
   test('each compaction is one compacted event with its reason and limit, its summary call a model-call, and the agent goes on from the summary', async () => {
     const ran = await runOnAdapter(
       {
@@ -293,5 +322,35 @@ describe('a server reached by URL', () => {
       await server.stop(true)
       delete process.env[secretVariable]
     }
+  })
+})
+
+describe('loop limit', () => {
+  // Catches an approved call counted twice: the approval gate's wake runs `beforeTool` again, and
+  // counting it again would end an attended agent one call before its limit (number-5 #719).
+  test('an approved call counts once toward the loop limit', async () => {
+    const wait = { tool: 'probe_wait', arguments: { seconds: 0 } }
+    const ran = await runOnAdapter(
+      {
+        agents: [{ ...LEAD, probeTools: ['wait'], loopLimit: 2 }],
+        message: 'Wait twice.',
+        answers: { [LEAD.name]: [wait, wait, { text: 'J5-DONE' }] },
+        contentMarkers: [],
+        mode: 'attended'
+      },
+      {
+        onEvent: async (event, run) => {
+          if (event.event === 'approval-asked') {
+            await run.person?.approve(event.call, { approved: true })
+          }
+          if (event.event === 'turn-ended') {
+            await run.person?.end()
+          }
+        }
+      }
+    )
+
+    expect(ran.ending).toEqual({ kind: 'answered', answer: 'J5-DONE' })
+    expect(ran.events.filter((event) => event.event === 'tool-call').map((event) => event.event === 'tool-call' && event.outcome)).toEqual(['ok', 'ok'])
   })
 })

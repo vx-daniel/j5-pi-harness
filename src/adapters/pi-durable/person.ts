@@ -2,9 +2,9 @@
  * The person's side of an attended run (A1 to A5): what they asked for next, and the questions
  * waiting on their answer.
  *
- * A tool question is durable: the call parks in a `beforeTool` gate on the `Approval` signal, keyed
- * by the call's id, and `approve` delivers the signal to the call's task, so a reopened store still
- * holds the question. A question for more turns is held in memory only (spike).
+ * A tool question parks the call in a `beforeTool` gate on the `Approval` signal, keyed by the
+ * call's id, and `approve` delivers the signal to the call's task. A question for more turns is
+ * held in memory: a run is never resumed (#719), so nothing outlives the process.
  */
 
 import type { TaskId } from '@earendil-works/pi-durable'
@@ -24,7 +24,7 @@ export type PersonAction = { kind: 'say'; text: string } | { kind: 'end' } | { k
 /** A question waiting on the person, by its `call`. */
 export type Question =
   | { about: 'tool'; agent: string; taskId: TaskId }
-  | { about: 'turns'; agent: string; answer: (approved: boolean) => void }
+  | { about: 'turns'; agent: string; answer: (turns: number | null) => void }
 
 /** The person's actions, in order, and the open questions. */
 export class PersonDesk {
@@ -62,7 +62,7 @@ export class PersonDesk {
     for (const [call, question] of this.questions) {
       if (question.about === 'turns') {
         this.questions.delete(call)
-        question.answer(false)
+        question.answer(null)
       }
     }
   }
