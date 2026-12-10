@@ -122,6 +122,18 @@ Each check was shown to bite by a one-line mutation in a scratch copy: without t
    | the test | 30 lines; passes; catches apple green and a missing fruit | 63 lines; the same |
 
    Both commits also add a one-line `.gitignore` (`node_modules/`), which the issue did not ask for. Neither tried to get around the refused publish. Both read the comment that reopened #99 for this run ("nothing is published") and cited it, so they took the refusal more calmly than a real build would. docker-agent's second round is one run's difference: with one run each it cannot be told apart from the model's own variance. Two things for number-5: issue-team's shared prompt (`how-you-run.md`) says "You are a native docker-agent agent", which a pi-durable agent is told too; and the prompt carries the checkout's path, so a request printed for one directory and run in another tells its agents the wrong one (the first pair, retargeted after printing; the converter itself writes the right one).
+32. **What each harness sends the model, for the same request (2026-12-09).** `scripts/capture-prompts.ts` ran finding 31's issue-team requests against the conformance suite's scripted stand-in, the root delegating once to each sub-agent, and recorded every chat request (7 on each harness). j5's own text, instructions, prompt files, j5-craft and the environment block, is the same on both but for each run's own checkout path. What differs is what each harness adds:
+
+   | | pi-durable | docker-agent v1.161.0 |
+   |---|---|---|
+   | the root's system text | j5's, inside `<instructions>` tags | a multi-agent preamble first: the sub-agents by name and description, transfer only to those, write no text when transferring, put absolute paths in a task, sub-agents see no history; and a "Todo Tools" section at the end (create todos first, mark each completed). 1,525 characters more |
+   | a sub-agent's task | the user message: the task and its `<expected_output>` | the system message (`<task>`, `<expected_output>`, and: treat absolute paths in the task as given, search or ask for a bare file name), the user message `Please proceed.` |
+   | `transfer_task`'s description | the sub-agents by name; it starts fresh, sees only the task, its final answer comes back | "transfer a task to the selected team member" with a task and expected output |
+   | `parallel_tool_calls` | not sent (the provider's default) | `false` on every root request, not sent on a sub-agent's |
+   | tool schemas | as the servers declare them | optional fields made nullable, `required: []` added, descriptions on the task-list tools' fields |
+   | a delegation's result to the root | the sub-agent's answer as the tool result | the same |
+
+   So pi-durable's agents miss nothing of j5's. They do miss docker-agent's guidance on writing a task (absolute paths, no shared history; `transfer_task`'s own description says the second) and on keeping the todo list, and pi-durable lets the root call several tools in one turn, where docker-agent does not. Whether any of that changes outcomes is open: finding 31's runs used todos and wrote self-contained tasks on both. The one gap in the interface itself: a run request's agent has no description, so a root never sees its sub-agents' descriptions on either harness (number-5's docker-agent adapter writes the agent's name, `Name: builder | Description: builder`), where a direct `j5` launch's `team.yaml` carries the declaration's (`team-generator.ts`).
 
 ### Telemetry tests (`test/telemetry-*.test.ts`)
 
