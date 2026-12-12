@@ -23,7 +23,7 @@
     "@opentelemetry/resources": "3.1.2",
     "@opentelemetry/sdk-metrics": "3.1.2",
     "@opentelemetry/sdk-trace": "3.1.2",
-    "@viaanix/number-5": "git+ssh://git@github.com/Viaanix/number-5.git#5711883d"
+    "@viaanix/number-5": "git+ssh://git@github.com/Viaanix/number-5.git#4007880c"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
