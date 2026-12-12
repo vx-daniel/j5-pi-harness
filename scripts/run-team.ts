@@ -102,13 +102,11 @@ const request = await buildTeamRunRequest({
   parameters: pairs(parameterWords),
   workingDirectory: resolve(flags.get('cwd')?.[0] ?? process.cwd()),
   agentModelIds,
-  modelEndpoint: { baseUrl: `${origin.origin}/v1`, tokenVariable: PROXY_TOKEN_VARIABLE },
-  mode: 'unattended',
+  proxyBaseUrl: `${origin.origin}/v1`,
   approvedTools: flags.get('approve') ?? [],
   environment: pairs(flags.get('env') ?? []),
   runId: `${teamName}-${entryPoint}-${Date.now()}`,
   deadline: null,
-  telemetry: null,
   recordDirectory: flags.get('record')?.[0] ?? null
 })
 

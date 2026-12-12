@@ -22,13 +22,11 @@ const options = (overrides: Partial<TeamRequestOptions> = {}): TeamRequestOption
   parameters: { since: 'week', output: 'report' },
   workingDirectory: process.cwd(),
   agentModelIds: { auditor: 'model-a', checker: 'model-c' },
-  modelEndpoint: { baseUrl: 'http://127.0.0.1:4141/v1', tokenVariable: 'PI_SWITCHBOARD_AUTH_TOKEN' },
-  mode: 'unattended',
+  proxyBaseUrl: 'http://127.0.0.1:4141/v1',
   approvedTools: [],
   environment: { J5_CLOSURE_AUDIT_DRY_RUN: '1' },
   runId: 'run-1',
   deadline: null,
-  telemetry: null,
   recordDirectory: null,
   now: new Date('2026-12-01T00:00:00Z'),
   ...overrides
@@ -79,7 +77,7 @@ describe('closure-audit as a run request', () => {
 
   test('permissions.allow becomes each agent\'s offered names, script tools bare; the publish is not pre-approved', async () => {
     const request = await buildTeamRunRequest(options())
-    expect(request.preApproved.auditor).toEqual(['closure_audit_list'])
+    expect(request.preApproved.auditor).toEqual(['closure_audit_list', 'transfer_task'])
     expect(request.preApproved.checker).toEqual([
       'closure_audit_item',
       'files_list',
@@ -98,8 +96,8 @@ describe('closure-audit as a run request', () => {
     ])
   })
 
-  test('an approved tool, by name or pattern, is pre-approved only for the agent that has it', async () => {
-    const request = await buildTeamRunRequest(options({ approvedTools: ['github_publish_*', 'transfer_task'] }))
+  test('an approved tool, by name or pattern, is pre-approved only for the agent that has it; delegation always is', async () => {
+    const request = await buildTeamRunRequest(options({ approvedTools: ['github_publish_*'] }))
     expect(request.preApproved.auditor).toEqual(['closure_audit_list', 'github_publish_closure_audit', 'transfer_task'])
     expect(request.preApproved.checker).not.toContain('github_publish_closure_audit')
     expect(request.preApproved.checker).not.toContain('transfer_task')
