@@ -17,7 +17,6 @@ import { survivingProbeProcesses } from '@viaanix/number-5/packages/harness/src/
 import { findAgentMarker, startScriptedStandIn } from '@viaanix/number-5/packages/harness/src/conformance/scripted-model.ts'
 import type { RunEnding } from '@viaanix/number-5/packages/harness/src/ending.ts'
 import type { HarnessEvent } from '@viaanix/number-5/packages/harness/src/events.ts'
-import type { HarnessRun } from '@viaanix/number-5/packages/harness/src/harness.ts'
 import type { RunRequest } from '@viaanix/number-5/packages/harness/src/run-request.ts'
 import { startRun } from '@viaanix/number-5/packages/harness/src/start-run.ts'
 
@@ -41,14 +40,12 @@ export interface RunOptions {
   /** Changes to the request the case builds. */
   request?: (request: RunRequest) => RunRequest
   adapter?: Partial<PiDurableHarnessOptions>
-  /** Called with each event, as a person would act on it. */
-  onEvent?: (event: HarnessEvent, run: HarnessRun) => Promise<void>
 }
 
 /**
  * Runs a case's request on the adapter.
  * @param options - The run, as conformance cases write it.
- * @param how - Changes to the request, the adapter's setup, and a person's part.
+ * @param how - Changes to the request and the adapter's setup.
  * @returns what it did
  */
 export async function runOnAdapter(options: CaseRunOptions, how: RunOptions = {}): Promise<Ran> {
@@ -66,7 +63,6 @@ export async function runOnAdapter(options: CaseRunOptions, how: RunOptions = {}
     const events: HarnessEvent[] = []
     for await (const event of handle.events) {
       events.splice(events.length, 0, event)
-      await how.onEvent?.(event, handle)
     }
     const ending = await handle.ending
     const survivors = survivingProbeProcesses(probeDirectory)

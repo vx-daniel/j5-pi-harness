@@ -326,29 +326,17 @@ describe('a server reached by URL', () => {
 })
 
 describe('loop limit', () => {
-  // Catches an approved call counted twice: the approval gate's wake runs `beforeTool` again, and
-  // counting it again would end an attended agent one call before its limit (number-5 #719).
-  test('an approved call counts once toward the loop limit', async () => {
+  // Catches an agent ended one call early: the limit is the number of identical calls in a row that
+  // may run, so the limit-th one runs and only one more would end the agent (D7, number-5 #719).
+  test('an agent may make exactly its loop limit of identical calls in a row', async () => {
     const wait = { tool: 'probe_wait', arguments: { seconds: 0 } }
-    const ran = await runOnAdapter(
-      {
-        agents: [{ ...LEAD, probeTools: ['wait'], loopLimit: 2 }],
-        message: 'Wait twice.',
-        answers: { [LEAD.name]: [wait, wait, { text: 'J5-DONE' }] },
-        contentMarkers: [],
-        mode: 'attended'
-      },
-      {
-        onEvent: async (event, run) => {
-          if (event.event === 'approval-asked') {
-            await run.person?.approve(event.call, { approved: true })
-          }
-          if (event.event === 'turn-ended') {
-            await run.person?.end()
-          }
-        }
-      }
-    )
+    const ran = await runOnAdapter({
+      agents: [{ ...LEAD, probeTools: ['wait'], loopLimit: 2 }],
+      message: 'Wait twice.',
+      answers: { [LEAD.name]: [wait, wait, { text: 'J5-DONE' }] },
+      contentMarkers: [],
+      preApproved: { [LEAD.name]: ['probe_wait'] }
+    })
 
     expect(ran.ending).toEqual({ kind: 'answered', answer: 'J5-DONE' })
     expect(ran.events.filter((event) => event.event === 'tool-call').map((event) => event.event === 'tool-call' && event.outcome)).toEqual(['ok', 'ok'])

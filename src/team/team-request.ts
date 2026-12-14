@@ -5,12 +5,13 @@
  * launch runs) and its launcher's converter of that file into a request (`buildInterfaceRequest`,
  * Viaanix/number-5#731), so a run here gets what a `j5 … --harness` queue run gets. What is left to
  * this file is what a launch decides around them: the entry point's message, the team's `bin/` on
- * PATH, and declared turn limits kept (the interface ends a capped agent's own task, not the run).
+ * PATH. Declared turn limits are kept: the interface ends a capped agent's own task, not the run.
  *
- * Harness-neutral: it builds a request any adapter takes. Unattended, with no telemetry, as
- * number-5's converter builds every request today.
+ * Harness-neutral: it builds a request any adapter takes, unattended as every j5 run is
+ * (Viaanix/number-5#738), with no telemetry unless asked.
  */
 
+import { homedir } from 'node:os'
 import { basename, delimiter } from 'node:path'
 
 import type { RunRequest } from '@viaanix/number-5/packages/harness/src/run-request.ts'
@@ -48,6 +49,10 @@ export interface TeamRequestOptions {
   recordDirectory: string | null
   /** When the run starts, for the environment block; now by default. */
   now?: Date
+  /** Where j5's skills are installed (`~/.agents/skills/`), whose files agents load; this user's home by default. */
+  homeDirectory?: string
+  /** Whether the run's telemetry goes to a job's relay, from its `OTEL_*` variables; off by default. */
+  telemetry?: boolean
 }
 
 /**
@@ -89,9 +94,6 @@ export async function buildTeamRunRequest(options: TeamRequestOptions): Promise<
     agentModelIds: options.agentModelIds,
     effort: undefined,
     approvedTools: options.approvedTools,
-    // The interface's turn limit ends the agent's own task, not the run (delegation semantics
-    // D8), so the declared caps stay; docker-agent's unattended run lifts them (#449).
-    unattended: false,
     proxyBaseUrl: options.proxyBaseUrl,
     mcpServerFiles: J5_SERVER_FILES,
     githubServerOrigin: undefined,
@@ -105,10 +107,12 @@ export async function buildTeamRunRequest(options: TeamRequestOptions): Promise<
       ...options.parameters
     }).trim(),
     workingDirectory,
+    homeDirectory: options.homeDirectory ?? homedir(),
     environment: { ...options.environment, PATH: teamPath(manifest, options.environment) },
     runId: options.runId,
     deadline: options.deadline,
     recordDirectory: options.recordDirectory,
+    telemetry: options.telemetry ?? false,
     now: options.now ?? new Date()
   })
 }
