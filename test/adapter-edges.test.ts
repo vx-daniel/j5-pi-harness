@@ -1,12 +1,14 @@
 // What the pi-durable adapter does where number-5's conformance suite does not reach: what the
 // model is sent for an agent's effort and cap, compaction, the deadline, a run that cannot start,
-// a model failure's notice, the task list's events, redaction of what an ending keeps, and a URL server's headers.
+// a model failure's notice, the task list's events, redaction of what an ending keeps, a URL
+// server's headers, the loop limit's count, and when a run reports `turn-ended`.
 
 import { describe, expect, test } from 'bun:test'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 
 import { LEAD } from '@viaanix/number-5/packages/harness/src/conformance/case-building.ts'
+import type { HarnessEvent } from '@viaanix/number-5/packages/harness/src/events.ts'
 
 import { runOnAdapter, TOKEN_VALUE } from './support.ts'
 
@@ -340,5 +342,52 @@ describe('loop limit', () => {
 
     expect(ran.ending).toEqual({ kind: 'answered', answer: 'J5-DONE' })
     expect(ran.events.filter((event) => event.event === 'tool-call').map((event) => event.event === 'tool-call' && event.outcome)).toEqual(['ok', 'ok'])
+  })
+})
+
+describe('turn-ended', () => {
+  /**
+   * The run's `turn-ended` events, as agent and reason.
+   * @param events - The run's events.
+   * @returns each `turn-ended` as `{ agent, reason }`
+   */
+  function turnsEnded(events: readonly HarnessEvent[]): { agent: string; reason: string }[] {
+    return events.flatMap((event) => (event.event === 'turn-ended' ? [{ agent: event.agent, reason: event.reason }] : []))
+  }
+
+  // Catches an answered run that never says its turn ended (the spec's `turn-ended`, which the
+  // docker-agent adapter also sends), one sent for a sub-agent's answer, which ends its task, not a
+  // turn, or one sent before the run's other events: it comes last, just before `run-ended`.
+  test("an answered run ends with one turn-ended, for the entry agent, before run-ended", async () => {
+    const ran = await runOnAdapter({
+      agents: [{ ...LEAD, delegatesTo: ['helper'] }, { name: 'helper', marker: 'J5-HELPER-AGENT' }],
+      message: 'Delegate.',
+      answers: {
+        [LEAD.name]: [{ tool: 'transfer_task', arguments: { agent: 'helper', task: 'Answer.' } }, { text: 'J5-DONE' }],
+        helper: [{ text: 'helped' }]
+      },
+      contentMarkers: [],
+      preApproved: { [LEAD.name]: ['transfer_task'] }
+    })
+
+    expect(ran.ending).toEqual({ kind: 'answered', answer: 'J5-DONE' })
+    expect(turnsEnded(ran.events)).toEqual([{ agent: LEAD.name, reason: 'answered' }])
+    expect(ran.events.slice(-2).map((event) => event.event)).toEqual(['turn-ended', 'run-ended'])
+  })
+
+  // Catches a turn reported answered when the entry agent was cut off: a run its turn limit ends
+  // says `limit-reached`, as the docker-agent adapter does, and no `turn-ended`.
+  test('a run its turn limit ends has no turn-ended', async () => {
+    const wait = { tool: 'probe_wait', arguments: { seconds: 0 } }
+    const ran = await runOnAdapter({
+      agents: [{ ...LEAD, probeTools: ['wait'], turnLimit: 2 }],
+      message: 'Keep waiting.',
+      answers: { [LEAD.name]: [wait, wait, wait, { text: 'J5-NEVER-REACHED' }] },
+      contentMarkers: ['J5-NEVER-REACHED'],
+      preApproved: { [LEAD.name]: ['probe_wait'] }
+    })
+
+    expect(ran.ending).toEqual({ kind: 'limit', agent: LEAD.name, limit: 'turns' })
+    expect(turnsEnded(ran.events)).toEqual([])
   })
 })
